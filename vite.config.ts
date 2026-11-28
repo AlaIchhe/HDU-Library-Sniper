@@ -16,6 +16,7 @@ export default defineConfig({
     }),
     tailwindcss(),
     VitePWA({
+      injectRegister: false,
       registerType: "autoUpdate",
       includeAssets: ["favicon.svg"],
       manifest: {

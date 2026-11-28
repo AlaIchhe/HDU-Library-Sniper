@@ -132,6 +132,18 @@ setOnUnauthorized(() => {
 
 initializeTheme()
 
+if ("serviceWorker" in navigator) {
+  if (isMyGo()) {
+    void navigator.serviceWorker.getRegistrations().then((regs) => {
+      for (const reg of regs) void reg.unregister()
+    })
+  } else {
+    window.addEventListener("load", () => {
+      void navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => undefined)
+    })
+  }
+}
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>

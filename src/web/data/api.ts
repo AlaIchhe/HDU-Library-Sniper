@@ -152,6 +152,7 @@ async function request<K extends keyof APIEndpoints>(
     text = await response.text()
   } catch (cause) {
     if (cause instanceof DOMException && cause.name === "AbortError") throw cause
+    console.error(`[api] ${route.method} ${resolveApiBase()}${path} failed:`, cause)
     throw new Error("无法连接本地后台服务，请确认服务已启动")
   }
 
