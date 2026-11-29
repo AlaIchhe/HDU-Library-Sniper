@@ -208,6 +208,10 @@ func TestUnifiedPlanLifecycle(t *testing.T) {
 }
 
 func TestCatalogPersistenceAndLongHorizonSWR(t *testing.T) {
+	prevInterval := catalogFetchInterval
+	catalogFetchInterval = 0
+	t.Cleanup(func() { catalogFetchInterval = prevInterval })
+
 	srv, _ := testRouter(t)
 	var roomListHits, searchGetHits, searchPostHits atomic.Int32
 	var seatTitle atomic.Value
@@ -371,8 +375,15 @@ func TestCatalogPersistenceAndLongHorizonSWR(t *testing.T) {
 }
 
 func TestCatalogSerializesConcurrentUpstreamFetches(t *testing.T) {
+	prevInterval := catalogFetchInterval
+	catalogFetchInterval = 40 * time.Millisecond
+	t.Cleanup(func() { catalogFetchInterval = prevInterval })
+
 	srv, _ := testRouter(t)
 	var inFlight, maxInFlight atomic.Int32
+	var postMu sync.Mutex
+	var postTimes []time.Time
+	var banNext atomic.Bool
 
 	hduMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -398,6 +409,16 @@ func TestCatalogSerializesConcurrentUpstreamFetches(t *testing.T) {
 						"space_category": map[string]any{"category_id": "591", "content_id": "3"},
 						"range":          map[string]any{"minBeginTime": 7, "maxEndTime": 22, "min_duration": 1, "max_duration": 15},
 					},
+				})
+				return
+			}
+			postMu.Lock()
+			postTimes = append(postTimes, time.Now())
+			postMu.Unlock()
+			if banNext.Load() {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"CODE":    1,
+					"MESSAGE": "当前校外网络请求过于频繁，请10分钟后再试",
 				})
 				return
 			}
@@ -455,5 +476,33 @@ func TestCatalogSerializesConcurrentUpstreamFetches(t *testing.T) {
 
 	if got := maxInFlight.Load(); got != 1 {
 		t.Fatalf("expected serialized upstream searchSeats concurrency=1, got max=%d", got)
+	}
+	if len(postTimes) != 3 {
+		t.Fatalf("expected 3 paced POST searchSeats calls, got %d", len(postTimes))
+	}
+	for i := 1; i < len(postTimes); i++ {
+		if gap := postTimes[i].Sub(postTimes[i-1]); gap < 30*time.Millisecond {
+			t.Fatalf("expected catalog fetches paced >= ~40ms, got gap=%v", gap)
+		}
+	}
+
+	// Once upstream reports a ban, subsequent cold catalog requests fail fast without hitting HDU again.
+	banNext.Store(true)
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/api/catalog/floors?roomQuery="+url.QueryEscape("space_category[category_id]=4&space_category[content_id]=40"), nil))
+	if rec1.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 on upstream ban, got %d", rec1.Code)
+	}
+	beforeCount := len(postTimes)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/catalog/floors?roomQuery="+url.QueryEscape("space_category[category_id]=5&space_category[content_id]=50"), nil))
+	if rec2.Code != http.StatusBadGateway || !strings.Contains(rec2.Body.String(), "冷却中") {
+		t.Fatalf("expected fast-fail cooldown response, got %d %s", rec2.Code, rec2.Body.String())
+	}
+	if len(postTimes) != beforeCount {
+		t.Fatalf("expected 0 upstream hits during catalog ban cooldown, got %d -> %d", beforeCount, len(postTimes))
+	}
+	if exec.WriteGate().Remaining() < time.Minute {
+		t.Fatalf("expected catalog ban to also defer global WriteGate, got %v", exec.WriteGate().Remaining())
 	}
 }

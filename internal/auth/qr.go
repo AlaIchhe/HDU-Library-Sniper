@@ -502,6 +502,7 @@ func (s *Service) completeQrLogin(ctx context.Context, token, flowkey string) er
 		return err
 	}
 	req.Header.Set("User-Agent", hdu.UserAgent)
+	req.Header.Set("Accept-Language", hdu.AcceptLanguage)
 	req.Header.Set("Origin", s.Endpoints.SSO)
 	req.Header.Set("Referer", s.Endpoints.SSOLoginPage)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -520,6 +521,7 @@ func (s *Service) completeQrLogin(ctx context.Context, token, flowkey string) er
 		return fmt.Errorf("扫码票据未被接受（CAS 最终停在 %s）", redactURL(finalURL))
 	}
 
+	s.Client.SetUserAgent(hdu.MobileUserAgent)
 	// CAS 回跳后图书馆侧建会话有一小段延迟，给几次短重试再判定失败。
 	if !s.validateAfterQr(ctx) {
 		return errors.New("扫码登录成功但图书馆会话校验失败")

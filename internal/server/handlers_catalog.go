@@ -17,15 +17,22 @@ import (
 
 const catalogStaleAfter = 30 * 24 * time.Hour
 
+// catalogFetchInterval enforces a gentle minimum gap between upstream HDU catalog
+// queries so rapid room-type switching cannot trigger off-campus rate limits.
+// Declared as a var so tests can shorten it without sleeping 1.5s per case.
+var catalogFetchInterval = 1500 * time.Millisecond
+
 var errNoFloorsAvailable = errors.New("该房间类型当前没有可预约楼层（可能尚未开放预约，请尝试其他房间类型）")
 
 // catalogFlights coalesces concurrent cold loads and background refreshes per cache key,
-// and serializes upstream HDU catalog fetches to avoid triggering server concurrency 404s.
+// serializes upstream HDU catalog fetches with gentle pacing, and short-circuits during cooldowns.
 type catalogFlights struct {
-	mu         sync.Mutex
-	fetchMu    sync.Mutex
-	locks      map[string]*sync.Mutex
-	refreshing map[string]bool
+	mu           sync.Mutex
+	fetchMu      sync.Mutex
+	lastFetch    time.Time
+	blockedUntil time.Time
+	locks        map[string]*sync.Mutex
+	refreshing   map[string]bool
 }
 
 func newCatalogFlights() *catalogFlights {
@@ -60,6 +67,43 @@ func (f *catalogFlights) finishRefresh(key string) {
 	f.mu.Lock()
 	delete(f.refreshing, key)
 	f.mu.Unlock()
+}
+
+func (f *catalogFlights) runFetch(ctx context.Context, onBan func(error), fn func(context.Context) error) error {
+	f.fetchMu.Lock()
+	defer f.fetchMu.Unlock()
+
+	now := time.Now()
+	if now.Before(f.blockedUntil) {
+		return hdu.LibraryError("馆方请求冷却中，请稍后再试")
+	}
+	if !f.lastFetch.IsZero() && catalogFetchInterval > 0 {
+		if wait := catalogFetchInterval - now.Sub(f.lastFetch); wait > 0 {
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return ctx.Err()
+			case <-t.C:
+			}
+		}
+	}
+
+	err := fn(ctx)
+	done := time.Now()
+	f.lastFetch = done
+	if err != nil {
+		switch {
+		case hdu.IsBanned(err):
+			f.blockedUntil = done.Add(hdu.AccountBanCooldown)
+			if onBan != nil {
+				onBan(err)
+			}
+		case hdu.IsThrottled(err):
+			f.blockedUntil = done.Add(hdu.ThrottleCooldown)
+		}
+	}
+	return err
 }
 
 func saveCatalogCache(s *Server, key string, val any, fetchedAt int64) {
@@ -118,9 +162,11 @@ func loadCatalog[T any](
 	var fresh T
 	var err error
 	if s.catalog != nil {
-		s.catalog.fetchMu.Lock()
-		fresh, err = fetch(reqCtx)
-		s.catalog.fetchMu.Unlock()
+		err = s.catalog.runFetch(reqCtx, s.noteCatalogBan, func(ctx context.Context) error {
+			var fetchErr error
+			fresh, fetchErr = fetch(ctx)
+			return fetchErr
+		})
 	} else {
 		fresh, err = fetch(reqCtx)
 	}
@@ -129,6 +175,12 @@ func loadCatalog[T any](
 	}
 	saveCatalogCache(s, key, fresh, time.Now().Unix())
 	return fresh, nil
+}
+
+func (s *Server) noteCatalogBan(err error) {
+	if s.Booking != nil && hdu.IsBanned(err) {
+		s.Booking.WriteGate().Defer(hdu.AccountBanCooldown)
+	}
 }
 
 func scheduleCatalogRefresh[T any](s *Server, key string, fetch func(ctx context.Context) (T, error)) {
@@ -142,10 +194,12 @@ func scheduleCatalogRefresh[T any](s *Server, key string, fetch func(ctx context
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), core.WriteTimeout)
 		defer cancel()
-		s.catalog.fetchMu.Lock()
-		fresh, err := fetch(ctx)
-		s.catalog.fetchMu.Unlock()
-		if err != nil {
+		var fresh T
+		if err := s.catalog.runFetch(ctx, s.noteCatalogBan, func(c context.Context) error {
+			var fetchErr error
+			fresh, fetchErr = fetch(c)
+			return fetchErr
+		}); err != nil {
 			return
 		}
 		saveCatalogCache(s, key, fresh, time.Now().Unix())
@@ -182,7 +236,6 @@ func (s *Server) handleFloors(w http.ResponseWriter, r *http.Request) {
 		r.Context(),
 		"floors:"+roomQuery,
 		func(ctx context.Context) (api.FloorsResponse, error) {
-			s.Auth.Client.ClearRoomMeta(roomQuery)
 			br, err := s.Auth.Client.BookingRange(ctx, roomQuery)
 			if err != nil {
 				return api.FloorsResponse{}, err
@@ -236,7 +289,6 @@ func (s *Server) handleDurations(w http.ResponseWriter, r *http.Request) {
 		r.Context(),
 		"range:"+roomQuery,
 		func(ctx context.Context) (core.BookingRange, error) {
-			s.Auth.Client.ClearRoomMeta(roomQuery)
 			return s.Auth.Client.BookingRange(ctx, roomQuery)
 		},
 	)

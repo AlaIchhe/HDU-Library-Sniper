@@ -17,8 +17,9 @@ const (
 	SSOBase         = "https://sso.hdu.edu.cn"
 	LoginEntry      = "/User/Index/hduCASLogin"
 	UserAgent       = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-	MobileUserAgent = "Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
+	MobileUserAgent = "Mozilla/5.0 (Linux; Android 13; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.200 Mobile Safari/537.36"
 	OpenIDUserAgent = "Mozilla/5.0 (Linux; Android 11; SM-G9910 wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/86.0.4240.99 XWEB/4375 MMWEBSDK/20221012 Mobile Safari/537.36 MicroMessenger/8.0.30.2260(0x28001E55) WeChat/arm64 Weixin NetType/WIFI Language/zh_CN ABI/arm64 miniProgram/wx5e72fc4ec15ca4e8"
+	AcceptLanguage  = "zh-CN,zh;q=0.9"
 )
 
 type category struct {
@@ -42,6 +43,7 @@ type LibraryClient struct {
 	mu         sync.Mutex
 	uid        string
 	name       string
+	userAgent  string
 	roomMeta   map[string]roomMetaEntry
 	onRefresh  func(context.Context) bool
 	onAuthLost func()
@@ -75,7 +77,8 @@ func NewClientWithBaseURL(baseURL string) *LibraryClient {
 			Jar:           jar,
 			CheckRedirect: noAuthRedirect,
 		},
-		roomMeta: make(map[string]roomMetaEntry),
+		userAgent: MobileUserAgent,
+		roomMeta:  make(map[string]roomMetaEntry),
 	}
 }
 
@@ -104,6 +107,28 @@ func (c *LibraryClient) SetIdentity(uid, name string) {
 	defer c.mu.Unlock()
 	c.uid = uid
 	c.name = name
+}
+
+// SetUserAgent pins the User-Agent used by this session (e.g. OpenIDUserAgent for WeChat OpenID
+// sessions, or MobileUserAgent for standard mobile browser sessions).
+func (c *LibraryClient) SetUserAgent(ua string) {
+	ua = strings.TrimSpace(ua)
+	if ua == "" {
+		ua = MobileUserAgent
+	}
+	c.mu.Lock()
+	c.userAgent = ua
+	c.mu.Unlock()
+}
+
+func (c *LibraryClient) UserAgent() string {
+	c.mu.Lock()
+	ua := c.userAgent
+	c.mu.Unlock()
+	if ua == "" {
+		return MobileUserAgent
+	}
+	return ua
 }
 
 func (c *LibraryClient) SetHooks(onRefresh func(context.Context) bool, onAuthLost func()) {
@@ -199,10 +224,13 @@ func (c *LibraryClient) requestIntoOnce(
 	if err != nil {
 		return NetworkError(err)
 	}
-	req.Header.Set("User-Agent", MobileUserAgent)
+	req.Header.Set("User-Agent", c.UserAgent())
 	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("Origin", c.baseURL)
+	req.Header.Set("Accept-Language", AcceptLanguage)
 	req.Header.Set("Referer", c.baseURL+"/")
+	if method != http.MethodGet {
+		req.Header.Set("Origin", c.baseURL)
+	}
 	if form != nil {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
 	}

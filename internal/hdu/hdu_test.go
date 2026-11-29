@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -350,5 +351,49 @@ func TestWriteGateMonotonicAndErrorCooldowns(t *testing.T) {
 	gate.NoteError(LibraryError("请求过于频繁，请10分钟后再试"))
 	if rem := gate.Remaining(); rem < AccountBanCooldown {
 		t.Fatalf("expected ban cooldown >= %v, got %v", AccountBanCooldown, rem)
+	}
+}
+
+func TestClientRequestHeadersAndSessionUserAgent(t *testing.T) {
+	if !strings.Contains(MobileUserAgent, "(KHTML, like Gecko)") || !strings.Contains(MobileUserAgent, "Mobile Safari/537.36") {
+		t.Fatalf("MobileUserAgent must be a standard mobile browser UA, got %q", MobileUserAgent)
+	}
+
+	var seenGetOrigin, seenPostOrigin, seenLang, seenUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenLang = r.Header.Get("Accept-Language")
+		seenUA = r.Header.Get("User-Agent")
+		if r.Method == http.MethodGet {
+			seenGetOrigin = r.Header.Get("Origin")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"DATA": map[string]any{"is_login": true, "uid": "304174", "user_info": map[string]any{"name": "测试"}},
+			})
+			return
+		}
+		seenPostOrigin = r.Header.Get("Origin")
+		_ = json.NewEncoder(w).Encode(map[string]any{"CODE": "ok", "DATA": map[string]any{"result": "success"}})
+	}))
+	defer srv.Close()
+
+	client := NewClientWithBaseURL(srv.URL)
+	if !client.ValidateOnce(context.Background()) {
+		t.Fatal("expected ValidateOnce success")
+	}
+	if seenGetOrigin != "" {
+		t.Fatalf("GET request must not send Origin header, got %q", seenGetOrigin)
+	}
+	if seenLang != AcceptLanguage || seenUA != MobileUserAgent {
+		t.Fatalf("GET headers mismatch: lang=%q ua=%q", seenLang, seenUA)
+	}
+
+	client.SetUserAgent(OpenIDUserAgent)
+	if _, err := client.Action(context.Background(), ActionCancel, "b1"); err != nil {
+		t.Fatalf("Action cancel: %v", err)
+	}
+	if seenPostOrigin != srv.URL {
+		t.Fatalf("POST request expected Origin=%q, got %q", srv.URL, seenPostOrigin)
+	}
+	if seenUA != OpenIDUserAgent {
+		t.Fatalf("expected pinned OpenIDUserAgent on POST, got %q", seenUA)
 	}
 }

@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.0.3] - 2026-11-29
+
+### Fixed
+- **修复发往馆方的请求头与 User-Agent 异常指纹**：
+  - 将 `MobileUserAgent` 替换为标准真实的 Android Chrome 移动端 UA（`Mozilla/5.0 (Linux; Android 13; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.200 Mobile Safari/537.36`），替换原先缺少 `(KHTML, like Gecko)` 和完整版本号的简写 UA。
+  - 为馆方与认证请求统一补全 `Accept-Language: zh-CN,zh;q=0.9`。
+  - 仅在非 `GET` 请求上附带 `Origin` 请求头，消除同源 `GET` 带 `Origin` 的非浏览器特征。
+  - OpenID 登录（含重启恢复会话）全程固定使用微信小程 `OpenIDUserAgent`，避免拿到 Cookie 后立刻切换设备 UA。
+- **加固创建方案时的目录查询防风控保护**：
+  - `catalogFlights` 串行上游拉取增加 `1.5s` 最小间隔，避免快速切换房间类型时连续刷 `searchSeats`。
+  - 去掉 `handleFloors` / `handleDurations` 中无条件调用 `ClearRoomMeta` 的冗余清理，减少重复 `GET /Seat/Index/searchSeats` 请求。
+  - 目录查询命中限流/封禁时进入冷却快速失败（不再继续打馆方），并同步推迟全局 `WriteGate`。
+
 ## [4.0.2] - 2026-11-29
 
 ### Added

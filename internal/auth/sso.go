@@ -51,6 +51,7 @@ func (s *Service) fetchLoginForm(ctx context.Context, jar *hdu.CookieJar) (*logi
 		return nil, err
 	}
 	req.Header.Set("User-Agent", hdu.UserAgent)
+	req.Header.Set("Accept-Language", hdu.AcceptLanguage)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("无法访问统一身份认证页面: %w", err)
@@ -105,6 +106,7 @@ func (s *Service) postLoginForm(ctx context.Context, jar *hdu.CookieJar, form *l
 		return nil, "", err
 	}
 	req.Header.Set("User-Agent", hdu.UserAgent)
+	req.Header.Set("Accept-Language", hdu.AcceptLanguage)
 	req.Header.Set("Origin", s.Endpoints.SSO)
 	req.Header.Set("Referer", form.actionURL)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -146,6 +148,7 @@ func (s *Service) loginPasswordInner(ctx context.Context, studentID, password st
 
 func (s *Service) finishPasswordLogin(ctx context.Context, jar *hdu.CookieJar) (LoginResult, error) {
 	s.Client.Jar().SetAll(jar.All())
+	s.Client.SetUserAgent(hdu.MobileUserAgent)
 	if !s.Client.ValidateOnce(ctx) {
 		return LoginResult{
 			Success: false,
@@ -215,6 +218,7 @@ func (s *Service) loginOpenIDLocked(ctx context.Context, openid string) LoginRes
 	prevCookies := s.Client.Jar().All()
 	prevUID := s.Client.UID()
 	prevName := s.Client.Name()
+	prevUA := s.Client.UserAgent()
 	s.mu.Lock()
 	prevCreds := s.creds
 	prevAuth := s.authenticated
@@ -224,6 +228,7 @@ func (s *Service) loginOpenIDLocked(ctx context.Context, openid string) LoginRes
 	rollback := func(msg string) LoginResult {
 		s.Client.Jar().SetAll(prevCookies)
 		s.Client.SetIdentity(prevUID, prevName)
+		s.Client.SetUserAgent(prevUA)
 		s.mu.Lock()
 		s.creds = prevCreds
 		s.authenticated = prevAuth
@@ -233,6 +238,7 @@ func (s *Service) loginOpenIDLocked(ctx context.Context, openid string) LoginRes
 	}
 
 	s.Client.Jar().Clear()
+	s.Client.SetUserAgent(hdu.OpenIDUserAgent)
 	client := s.newHTTPClient(s.Client.Jar())
 	target := s.Endpoints.Library + "/content/index/startUp/openid/" + url.PathEscape(openid) + "/"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
@@ -240,6 +246,7 @@ func (s *Service) loginOpenIDLocked(ctx context.Context, openid string) LoginRes
 		return rollback(err.Error())
 	}
 	req.Header.Set("User-Agent", hdu.OpenIDUserAgent)
+	req.Header.Set("Accept-Language", hdu.AcceptLanguage)
 	resp, err := client.Do(req)
 	if err != nil {
 		return rollback(fmt.Sprintf("OpenID 登录请求失败: %v", err))

@@ -181,6 +181,9 @@ func TestSessionChangeCallbacksAndRefreshingReset(t *testing.T) {
 	if res := svc.LoginOpenID(context.Background(), "abcdef_123"); !res.Success {
 		t.Fatalf("login failed: %+v", res)
 	}
+	if got := svc.Client.UserAgent(); got != hdu.OpenIDUserAgent {
+		t.Fatalf("expected OpenID session to keep OpenIDUserAgent, got %q", got)
+	}
 	svc.MarkLost()
 	// Duplicate MarkLost does not re-emit identical state.
 	svc.MarkLost()

@@ -217,6 +217,11 @@ func (s *Service) Restore(ctx context.Context) bool {
 	if rec.Cookies != "" {
 		_ = s.Client.Jar().ImportJSON(rec.Cookies)
 	}
+	if creds != nil && creds.OpenID != "" {
+		s.Client.SetUserAgent(hdu.OpenIDUserAgent)
+	} else {
+		s.Client.SetUserAgent(hdu.MobileUserAgent)
+	}
 	if rec.UID != "" {
 		s.Client.SetIdentity(rec.UID, rec.Name)
 	}
@@ -316,6 +321,7 @@ func (s *Service) Logout() error {
 	}
 	s.Client.Jar().Clear()
 	s.Client.SetIdentity("", "")
+	s.Client.SetUserAgent(hdu.MobileUserAgent)
 	s.Client.ClearRoomMeta()
 	err := s.Store.ClearSession()
 	if wasAuth {
