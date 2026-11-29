@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
@@ -366,5 +367,93 @@ func TestCatalogPersistenceAndLongHorizonSWR(t *testing.T) {
 	freshResp := req(h3, http.MethodGet, floorsPath)
 	if !strings.Contains(freshResp.Body.String(), `"202"`) {
 		t.Fatalf("expected subsequent request to return updated SQLite seat 202, got %s", freshResp.Body.String())
+	}
+}
+
+func TestCatalogSerializesConcurrentUpstreamFetches(t *testing.T) {
+	srv, _ := testRouter(t)
+	var inFlight, maxInFlight atomic.Int32
+
+	hduMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/content/index/startUp/openid/abcdef_123/":
+			w.WriteHeader(http.StatusOK)
+		case "/User/Center/baseInfo":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"DATA": map[string]any{"is_login": true, "uid": "304174", "user_info": map[string]any{"name": "陈同学"}},
+			})
+		case "/Seat/Index/searchSeats":
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(25 * time.Millisecond)
+			inFlight.Add(-1)
+			if r.Method == http.MethodGet {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"space_category": map[string]any{"category_id": "591", "content_id": "3"},
+						"range":          map[string]any{"minBeginTime": 7, "maxEndTime": 22, "min_duration": 1, "max_duration": 15},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"allContent": map[string]any{
+					"children": []any{
+						map[string]any{}, map[string]any{},
+						map[string]any{
+							"children": map[string]any{
+								"children": []any{
+									map[string]any{
+										"roomName": "自习一楼",
+										"seatMap": map[string]any{
+											"info": map[string]any{"id": 1559},
+											"POIs": []any{map[string]any{"id": "1", "title": "101", "state": "0"}},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+		}
+	}))
+	defer hduMock.Close()
+
+	bus := events.NewBus()
+	authSvc := auth.NewServiceWithEndpoints(srv.Store, nil, auth.Endpoints{Library: hduMock.URL})
+	exec := booking.NewExecutor(srv.Store, bus)
+	sched := scheduler.New(srv.Store, authSvc, exec, bus)
+	s := NewWithOptions(srv.Store, authSvc, exec, sched, bus, nil, Options{})
+	_ = authSvc.LoginOpenID(t.Context(), "abcdef_123")
+	h := s.Handler()
+
+	queries := []string{
+		"space_category[category_id]=1&space_category[content_id]=10",
+		"space_category[category_id]=2&space_category[content_id]=20",
+		"space_category[category_id]=3&space_category[content_id]=30",
+	}
+	var wg sync.WaitGroup
+	for _, q := range queries {
+		wg.Add(1)
+		go func(roomQuery string) {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			target := "/api/catalog/floors?roomQuery=" + url.QueryEscape(roomQuery) + "&roomType=" + url.QueryEscape("自习室")
+			h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, target, nil))
+			if rec.Code != http.StatusOK {
+				t.Errorf("floors(%s) = %d %s", roomQuery, rec.Code, rec.Body.String())
+			}
+		}(q)
+	}
+	wg.Wait()
+
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("expected serialized upstream searchSeats concurrency=1, got max=%d", got)
 	}
 }

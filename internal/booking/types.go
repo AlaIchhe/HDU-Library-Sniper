@@ -8,9 +8,12 @@ import (
 )
 
 const (
-	PollInterval  = 300 * time.Millisecond
-	WriteInterval = 10 * time.Second
-	AccountBan    = 10 * time.Minute
+	// PollInterval is the calm retry interval when Floors() is unavailable (404/timeout)
+	// or all candidate seats are currently occupied and no write was submitted.
+	PollInterval     = 2 * time.Second
+	WriteInterval    = hdu.DefaultWriteInterval
+	ThrottleCooldown = hdu.ThrottleCooldown
+	AccountBan       = hdu.AccountBanCooldown
 )
 
 // Client defines the strongly-typed library operations required by Executor.
@@ -31,6 +34,9 @@ type SlotResult struct {
 	Unverified    bool   `json:"unverified,omitempty"`
 	Blocked       bool   `json:"blocked,omitempty"`
 	SeatQueryBusy bool   `json:"seatQueryBusy,omitempty"`
+
+	attemptedWrite  bool
+	deadlineReached bool
 }
 
 type RunResult struct {

@@ -300,3 +300,55 @@ func TestActionContractsAndTimeouts(t *testing.T) {
 		t.Fatalf("expected read timeout classified as RequestTimeout, got %v", err)
 	}
 }
+
+type stubClock struct{ now time.Time }
+
+func (c *stubClock) Now() time.Time { return c.now }
+
+func TestWriteGateMonotonicAndErrorCooldowns(t *testing.T) {
+	clk := &stubClock{now: time.Date(2026, 11, 29, 20, 0, 0, 0, core.Shanghai)}
+	var sleeps []time.Duration
+	gate := NewWriteGate(DefaultWriteInterval, clk, func(_ context.Context, d time.Duration) {
+		sleeps = append(sleeps, d)
+		clk.now = clk.now.Add(d)
+	})
+
+	if err := gate.Wait(context.Background()); err != nil {
+		t.Fatalf("first Wait: %v", err)
+	}
+	gate.Complete()
+	if len(sleeps) != 0 {
+		t.Fatalf("expected first write without delay, got sleeps=%v", sleeps)
+	}
+
+	// Advance 3s and ensure Wait sleeps the remaining 7s.
+	clk.now = clk.now.Add(3 * time.Second)
+	if err := gate.Wait(context.Background()); err != nil {
+		t.Fatalf("second Wait: %v", err)
+	}
+	if len(sleeps) != 1 || sleeps[0] != 7*time.Second {
+		t.Fatalf("expected 7s sleep, got %v", sleeps)
+	}
+
+	// NoteError with throttle pushes cooldown to >= 25s, and a shorter Defer must NEVER shrink it.
+	gate.NoteError(LibraryError("请求太频繁了"))
+	gate.Defer(5 * time.Second)
+	if rem := gate.Remaining(); rem < ThrottleCooldown {
+		t.Fatalf("expected monotonic throttle cooldown >= %v, got %v", ThrottleCooldown, rem)
+	}
+
+	// WaitBefore must fail fast with ErrWriteDeadlineExceeded without sleeping when past deadline.
+	beforeCount := len(sleeps)
+	if err := gate.WaitBefore(context.Background(), clk.Now().Add(5*time.Second)); err != ErrWriteDeadlineExceeded {
+		t.Fatalf("expected ErrWriteDeadlineExceeded, got %v", err)
+	}
+	if len(sleeps) != beforeCount {
+		t.Fatalf("WaitBefore should not sleep when slot exceeds deadline")
+	}
+
+	// Ban error extends global cooldown to 10m.
+	gate.NoteError(LibraryError("请求过于频繁，请10分钟后再试"))
+	if rem := gate.Remaining(); rem < AccountBanCooldown {
+		t.Fatalf("expected ban cooldown >= %v, got %v", AccountBanCooldown, rem)
+	}
+}

@@ -2,11 +2,11 @@ package booking
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"hdu-library-sniper/internal/api"
@@ -26,14 +26,13 @@ const (
 
 // Executor runs immediate, dry-run, 19:59 prelock, and 20:00 burst seat reservations.
 type Executor struct {
-	store         *store.Store
-	bus           *events.Bus
-	clock         core.Clock
-	writeInterval atomic.Int64 // nanoseconds
-	sleepFn       func(context.Context, time.Duration)
+	store   *store.Store
+	bus     *events.Bus
+	clock   core.Clock
+	sleepFn func(context.Context, time.Duration)
+	gate    *hdu.WriteGate
 
 	mu          sync.Mutex
-	writeSlot   time.Time
 	lockedSeats []Lock
 }
 
@@ -48,19 +47,30 @@ func NewExecutorWithOptions(st *store.Store, bus *events.Bus, clock core.Clock, 
 	if sleepFn == nil {
 		sleepFn = sleepContext
 	}
-	e := &Executor{
-		store:     st,
-		bus:       bus,
-		clock:     clock,
-		sleepFn:   sleepFn,
-		writeSlot: clock.Now(),
+	return &Executor{
+		store:   st,
+		bus:     bus,
+		clock:   clock,
+		sleepFn: sleepFn,
+		gate:    hdu.NewWriteGate(WriteInterval, clock, sleepFn),
 	}
-	e.writeInterval.Store(int64(WriteInterval))
-	return e
+}
+
+// WriteGate returns the monotonic global write gate shared across booking, check-in, and manual actions.
+func (e *Executor) WriteGate() *hdu.WriteGate {
+	return e.gate
 }
 
 func (e *Executor) SetWriteInterval(d time.Duration) {
-	e.writeInterval.Store(int64(d))
+	e.gate.SetInterval(d)
+}
+
+// NoteExternalWrite records a completed write outside Executor (e.g. manual booking action).
+func (e *Executor) NoteExternalWrite(err error) {
+	if e == nil || e.gate == nil {
+		return
+	}
+	e.gate.NoteError(err)
 }
 
 func sleepContext(ctx context.Context, d time.Duration) {
@@ -75,25 +85,13 @@ func sleepContext(ctx context.Context, d time.Duration) {
 	}
 }
 
-func (e *Executor) pacedWrite(ctx context.Context, fn func() (hdu.ActionResult, error)) (hdu.ActionResult, error) {
-	now := e.clock.Now()
-	interval := time.Duration(e.writeInterval.Load())
-
-	e.mu.Lock()
-	target := e.writeSlot
-	if now.After(target) {
-		target = now
+func (e *Executor) pacedWrite(ctx context.Context, deadline time.Time, fn func() (hdu.ActionResult, error)) (hdu.ActionResult, error) {
+	if err := e.gate.WaitBefore(ctx, deadline); err != nil {
+		return hdu.ActionResult{}, err
 	}
-	e.writeSlot = target.Add(interval)
-	e.mu.Unlock()
-
-	if wait := target.Sub(now); wait > 0 {
-		e.sleepFn(ctx, wait)
-		if ctx.Err() != nil {
-			return hdu.ActionResult{}, ctx.Err()
-		}
-	}
-	return fn()
+	resp, err := fn()
+	e.gate.Complete()
+	return resp, err
 }
 
 func (e *Executor) Run(ctx context.Context, client Client) RunResult {
@@ -101,14 +99,19 @@ func (e *Executor) Run(ctx context.Context, client Client) RunResult {
 }
 
 func (e *Executor) RunDry(ctx context.Context, client Client, dryRun bool) RunResult {
-	res := e.runAttempt(ctx, client, dryRun, nil)
+	res := e.runAttempt(ctx, client, dryRun, true, time.Time{}, nil)
 	if !dryRun {
 		e.finishRun(res)
 	}
 	return res
 }
 
-// RunBurst polls at PollInterval after 20:00 while write pacing limits write submissions.
+// RunBurst submits seats after 20:00 using a decoupled read/write state machine:
+//   - Slots with a prelocked seatId submit directly through the monotonic global WriteGate
+//     without hammering myBookingList or Floors() on every round.
+//   - Slots without a prelocked seatId (or after falling back from an unavailable primary seat)
+//     query Floors() calmly at PollInterval until available, then submit through the same WriteGate.
+//   - The monotonic WriteGate is never reset on 404 or timeout.
 func (e *Executor) RunBurst(ctx context.Context, client Client, timeout time.Duration) RunResult {
 	deadline := e.clock.Now().Add(timeout)
 	finished := make(map[string]SlotResult)
@@ -117,7 +120,8 @@ func (e *Executor) RunBurst(ctx context.Context, client Client, timeout time.Dur
 	var busySince time.Time
 
 	for {
-		res := e.runAttempt(ctx, client, false, finished)
+		res := e.runAttempt(ctx, client, false, false, deadline, finished)
+		deadlineReached := false
 		for _, m := range res.Slots {
 			if m.Blocked {
 				res.Success = false
@@ -125,6 +129,9 @@ func (e *Executor) RunBurst(ctx context.Context, client Client, timeout time.Dur
 				e.clearLocks()
 				e.finishRun(res)
 				return res
+			}
+			if m.deadlineReached {
+				deadlineReached = true
 			}
 			if m.Success || m.Terminal {
 				if _, ok := finished[m.SlotID]; !ok {
@@ -152,17 +159,20 @@ func (e *Executor) RunBurst(ctx context.Context, client Client, timeout time.Dur
 				}
 			}
 		}
-		if res.Success || !pending || !e.clock.Now().Before(deadline) || ctx.Err() != nil {
+		if res.Success || !pending || deadlineReached || !e.clock.Now().Before(deadline) || ctx.Err() != nil {
 			e.clearLocks()
 			e.finishRun(res)
 			return res
 		}
 
 		seatQueryBusy := false
+		wrote := false
 		for _, m := range res.Slots {
 			if m.SeatQueryBusy {
 				seatQueryBusy = true
-				break
+			}
+			if m.attemptedWrite {
+				wrote = true
 			}
 		}
 		if seatQueryBusy {
@@ -174,9 +184,6 @@ func (e *Executor) RunBurst(ctx context.Context, client Client, timeout time.Dur
 					"at":     "first",
 				})
 			}
-			e.mu.Lock()
-			e.writeSlot = e.clock.Now()
-			e.mu.Unlock()
 		} else if !busySince.IsZero() {
 			_ = e.store.WriteAudit("booking_seat_query_recovered", map[string]any{
 				"busyRounds": busyRounds,
@@ -186,11 +193,16 @@ func (e *Executor) RunBurst(ctx context.Context, client Client, timeout time.Dur
 			busyRounds = 0
 		}
 
-		rem := deadline.Sub(e.clock.Now())
-		if rem > PollInterval {
-			rem = PollInterval
+		// When writes occurred and the global write gate already holds an active cooldown,
+		// let the next round's pacedWrite sleep the exact remaining cooldown instead of
+		// stacking an extra PollInterval delay on top.
+		if seatQueryBusy || !wrote || e.gate.Remaining() == 0 {
+			rem := deadline.Sub(e.clock.Now())
+			if rem > PollInterval {
+				rem = PollInterval
+			}
+			e.sleepFn(ctx, rem)
 		}
-		e.sleepFn(ctx, rem)
 	}
 }
 
@@ -222,13 +234,23 @@ func (e *Executor) finishRun(res RunResult) {
 	})
 }
 
-func (e *Executor) runAttempt(ctx context.Context, client Client, dryRun bool, finished map[string]SlotResult) RunResult {
+func (e *Executor) runAttempt(
+	ctx context.Context,
+	client Client,
+	dryRun bool,
+	checkBooked bool,
+	deadline time.Time,
+	finished map[string]SlotResult,
+) RunResult {
 	plan, err := e.store.EnabledPlan()
 	if err != nil || plan == nil {
 		return RunResult{Message: "没有启用的预约方案", Slots: []SlotResult{}}
 	}
 	slots := sortedSlots(plan)
-	booked := e.bookedBeginTimes(ctx, client)
+	var booked map[int64]bool
+	if checkBooked {
+		booked = e.bookedBeginTimes(ctx, client)
+	}
 	now := e.clock.Now()
 	results := make([]SlotResult, 0, len(slots))
 
@@ -253,28 +275,35 @@ func (e *Executor) runAttempt(ctx context.Context, client Client, dryRun bool, f
 			}
 		} else {
 			preferred := e.findLock(slot.ID, beginSec)
-			res = e.executeSlot(ctx, client, &slot, begin, dryRun, preferred, "", booked)
-			if preferred != nil && !res.Success && !res.Terminal && !res.Unverified &&
+			res = e.executeSlot(ctx, client, &slot, begin, dryRun, deadline, preferred, "", booked)
+			if preferred != nil && !res.Success && !res.Terminal && !res.Unverified && !res.deadlineReached &&
 				hdu.IsSeatUnavailable(hdu.LibraryError(res.Message)) {
 				e.removeLock(slot.ID, beginSec)
 				skip := preferred.SeatNum
 				if slot.SeatNum == preferred.SeatNum && len(slot.FallbackSeats) == 0 {
 					skip = ""
 				}
-				res = e.executeSlot(ctx, client, &slot, begin, dryRun, nil, skip, booked)
+				fallbackRes := e.executeSlot(ctx, client, &slot, begin, dryRun, deadline, nil, skip, booked)
+				fallbackRes.attemptedWrite = fallbackRes.attemptedWrite || res.attemptedWrite
+				res = fallbackRes
 			}
 		}
 		if res.Success {
 			e.removeLock(slot.ID, beginSec)
 		}
-		_ = e.store.WriteAudit("booking_slot_finished", map[string]any{
-			"planId":  plan.ID,
-			"slotId":  slot.ID,
-			"success": res.Success,
-			"seatNum": res.SeatNum,
-			"message": res.Message,
-		})
+		if !res.deadlineReached {
+			_ = e.store.WriteAudit("booking_slot_finished", map[string]any{
+				"planId":  plan.ID,
+				"slotId":  slot.ID,
+				"success": res.Success,
+				"seatNum": res.SeatNum,
+				"message": res.Message,
+			})
+		}
 		results = append(results, res)
+		if res.Blocked || res.deadlineReached {
+			break
+		}
 	}
 
 	allOK := len(results) > 0
@@ -315,46 +344,59 @@ func (e *Executor) executeSlot(
 	slot *core.PlanSlot,
 	begin time.Time,
 	dryRun bool,
+	deadline time.Time,
 	preferred *Lock,
 	skipSeat string,
 	snapshot map[int64]bool,
 ) SlotResult {
-	var candidates []string
-	if preferred != nil {
-		candidates = []string{preferred.SeatNum}
-	} else {
-		all := append([]string{slot.SeatNum}, slot.FallbackSeats...)
-		for _, s := range all {
-			if skipSeat == "" || skipSeat != s {
-				candidates = append(candidates, s)
+	// Path A: We already resolved a seatId at 19:59 prelock. Submit directly through the
+	// global monotonic write gate without querying Floors() on every round.
+	if preferred != nil && !dryRun {
+		resp, bookErr := e.pacedWrite(ctx, deadline, func() (hdu.ActionResult, error) {
+			return client.BookSeat(ctx, preferred.SeatID, begin, slot.DurationHours)
+		})
+		if errors.Is(bookErr, hdu.ErrWriteDeadlineExceeded) {
+			return SlotResult{
+				SlotID:          slot.ID,
+				SeatNum:         preferred.SeatNum,
+				Message:         bookErr.Error(),
+				deadlineReached: true,
 			}
+		}
+		var res SlotResult
+		if bookErr != nil {
+			res = e.bookingFailure(ctx, client, slot, begin, preferred.SeatNum, bookErr, snapshot)
+		} else {
+			res = e.finalizeBooking(ctx, client, slot, begin, preferred.SeatNum, resp, snapshot)
+		}
+		res.attemptedWrite = true
+		return res
+	}
+
+	// Path B: No prelocked seatId (or dry-run / fallback after primary unavailable).
+	// Query Floors() once, filter free seats by POI.state == "0", and submit through the write gate.
+	all := append([]string{slot.SeatNum}, slot.FallbackSeats...)
+	candidates := make([]string, 0, len(all))
+	for _, s := range all {
+		if skipSeat == "" || skipSeat != s {
+			candidates = append(candidates, s)
+		}
+	}
+
+	floors, err := client.Floors(ctx, slot.RoomQuery, begin, slot.DurationHours)
+	if err != nil {
+		return SlotResult{
+			SlotID:        slot.ID,
+			Message:       fmt.Sprintf("房间或座位查询失败: %v", err),
+			SeatQueryBusy: hdu.IsSeatQueryBlocked(err),
 		}
 	}
 
 	last := SlotResult{SlotID: slot.ID, Message: "未找到可用座位"}
-	seatQueryBusy := false
-	floors, err := client.Floors(ctx, slot.RoomQuery, begin, slot.DurationHours)
-	if err != nil {
-		seatQueryBusy = hdu.IsSeatQueryBlocked(err)
-		last = SlotResult{
-			SlotID:        slot.ID,
-			Message:       fmt.Sprintf("房间或座位查询失败: %v", err),
-			SeatQueryBusy: seatQueryBusy,
-		}
-	}
-
+	attemptedWrite := false
 	for _, seatNum := range candidates {
-		var seatID string
-		var hasID bool
-		if preferred != nil && preferred.SeatNum == seatNum {
-			seatID, hasID = preferred.SeatID, true
-		} else if floors != nil {
-			seatID, hasID = seatIDFromFloors(floors, slot.FloorID, seatNum)
-		}
+		seatID, hasID := seatIDFromFloors(floors, slot.FloorID, seatNum)
 		if !hasID {
-			if floors == nil {
-				continue
-			}
 			last = SlotResult{
 				SlotID:  slot.ID,
 				SeatNum: seatNum,
@@ -362,7 +404,7 @@ func (e *Executor) executeSlot(
 			}
 			continue
 		}
-		if floors != nil && !seatIsFree(floors, slot.FloorID, seatNum) {
+		if !seatIsFree(floors, slot.FloorID, seatNum) {
 			last = SlotResult{
 				SlotID:  slot.ID,
 				SeatNum: seatNum,
@@ -372,30 +414,39 @@ func (e *Executor) executeSlot(
 		}
 		if dryRun {
 			return SlotResult{
-				SlotID:        slot.ID,
-				SeatNum:       seatNum,
-				Success:       true,
-				Message:       "预演成功，未提交预约请求",
-				SeatQueryBusy: seatQueryBusy,
+				SlotID:  slot.ID,
+				SeatNum: seatNum,
+				Success: true,
+				Message: "预演成功，未提交预约请求",
 			}
 		}
 
-		resp, bookErr := e.pacedWrite(ctx, func() (hdu.ActionResult, error) {
+		resp, bookErr := e.pacedWrite(ctx, deadline, func() (hdu.ActionResult, error) {
 			return client.BookSeat(ctx, seatID, begin, slot.DurationHours)
 		})
+		if errors.Is(bookErr, hdu.ErrWriteDeadlineExceeded) {
+			return SlotResult{
+				SlotID:          slot.ID,
+				SeatNum:         seatNum,
+				Message:         bookErr.Error(),
+				attemptedWrite:  attemptedWrite,
+				deadlineReached: true,
+			}
+		}
+		attemptedWrite = true
 		var res SlotResult
 		if bookErr != nil {
 			res = e.bookingFailure(ctx, client, slot, begin, seatNum, bookErr, snapshot)
 		} else {
 			res = e.finalizeBooking(ctx, client, slot, begin, seatNum, resp, snapshot)
 		}
-		res.SeatQueryBusy = seatQueryBusy
+		res.attemptedWrite = true
 		if res.Success || res.Terminal || res.Unverified {
 			return res
 		}
 		last = res
 	}
-	last.SeatQueryBusy = seatQueryBusy
+	last.attemptedWrite = attemptedWrite
 	return last
 }
 
@@ -408,6 +459,20 @@ func (e *Executor) bookingFailure(
 	err error,
 	snapshot map[int64]bool,
 ) SlotResult {
+	if hdu.IsBanned(err) {
+		e.gate.Defer(AccountBan)
+		return SlotResult{
+			SlotID:   slot.ID,
+			SeatNum:  seatNum,
+			Terminal: true,
+			Blocked:  true,
+			Message:  fmt.Sprintf("账号已被馆方限流，需等待 %d 分钟：%s", int(AccountBan.Minutes()), err.Error()),
+		}
+	}
+	if hdu.IsThrottled(err) {
+		e.gate.Defer(ThrottleCooldown)
+		return SlotResult{SlotID: slot.ID, SeatNum: seatNum, Message: err.Error()}
+	}
 	if hdu.IsAuthExpired(err) {
 		return SlotResult{SlotID: slot.ID, SeatNum: seatNum, Message: err.Error()}
 	}
@@ -464,6 +529,7 @@ func (e *Executor) finalizeBooking(
 	msg := resp.Message
 	libErr := hdu.LibraryError(msg)
 	if hdu.IsBanned(libErr) {
+		e.gate.Defer(AccountBan)
 		return SlotResult{
 			SlotID:   slot.ID,
 			SeatNum:  seatNum,
@@ -472,7 +538,11 @@ func (e *Executor) finalizeBooking(
 			Message:  fmt.Sprintf("账号已被馆方限流，需等待 %d 分钟：%s", int(AccountBan.Minutes()), msg),
 		}
 	}
-	if hdu.IsThrottled(libErr) || hdu.IsFlowError(libErr) {
+	if hdu.IsThrottled(libErr) {
+		e.gate.Defer(ThrottleCooldown)
+		return SlotResult{SlotID: slot.ID, SeatNum: seatNum, Message: msg}
+	}
+	if hdu.IsFlowError(libErr) || hdu.IsNotOpenYet(libErr) {
 		return SlotResult{SlotID: slot.ID, SeatNum: seatNum, Message: msg}
 	}
 
@@ -552,6 +622,7 @@ func (e *Executor) bookedBeginTimes(ctx context.Context, client Client) map[int6
 }
 
 // LockOnce runs the 19:59:00 single-shot prelock for each slot of the enabled plan.
+// Stops immediately on ban or throttle to protect the 20:00 cumulative write budget.
 func (e *Executor) LockOnce(ctx context.Context, client Client) LockResult {
 	plan, err := e.store.EnabledPlan()
 	if err != nil || plan == nil {
@@ -566,6 +637,7 @@ func (e *Executor) LockOnce(ctx context.Context, client Client) LockResult {
 	locks := make([]Lock, 0, len(slots))
 	var failures []string
 	attempted := 0
+	terminal := false
 
 	for i := range slots {
 		slot := slots[i]
@@ -575,15 +647,19 @@ func (e *Executor) LockOnce(ctx context.Context, client Client) LockResult {
 			continue
 		}
 		attempted++
-		lk, reason := e.prelockAttempt(ctx, client, &slot, begin)
+		lk, reason, abort := e.prelockAttempt(ctx, client, &slot, begin)
 		if reason != "" {
 			failures = append(failures, slot.SeatNum+"："+reason)
 		} else {
 			locks = append(locks, lk)
 		}
+		if abort {
+			terminal = true
+			break
+		}
 	}
 
-	success := attempted > 0 && len(failures) == 0
+	success := attempted > 0 && len(failures) == 0 && !terminal
 	held := 0
 	for _, lk := range locks {
 		if lk.Locked {
@@ -610,37 +686,56 @@ func (e *Executor) LockOnce(ctx context.Context, client Client) LockResult {
 		"elapsedMs": e.clock.Now().Sub(started).Milliseconds(),
 		"locks":     len(locks),
 		"held":      held,
+		"terminal":  terminal,
 		"message":   msg,
 	})
 
 	return LockResult{
-		PlanID:  plan.ID,
-		Success: success,
-		Message: msg,
-		Locks:   locks,
+		PlanID:   plan.ID,
+		Success:  success,
+		Message:  msg,
+		Locks:    locks,
+		Terminal: terminal,
 	}
 }
 
-func (e *Executor) prelockAttempt(ctx context.Context, client Client, slot *core.PlanSlot, begin time.Time) (Lock, string) {
+func (e *Executor) prelockAttempt(ctx context.Context, client Client, slot *core.PlanSlot, begin time.Time) (Lock, string, bool) {
 	floors, err := client.Floors(ctx, slot.RoomQuery, begin, slot.DurationHours)
 	if err != nil {
-		return Lock{}, fmt.Sprintf("座位查询失败: %v", err)
+		return Lock{}, fmt.Sprintf("座位查询失败: %v", err), false
 	}
 	seatID, ok := seatIDFromFloors(floors, slot.FloorID, slot.SeatNum)
 	if !ok {
-		return Lock{}, fmt.Sprintf("座位 %s 不在座位图中", slot.SeatNum)
+		return Lock{}, fmt.Sprintf("座位 %s 不在座位图中", slot.SeatNum), false
 	}
 	if !seatIsFree(floors, slot.FloorID, slot.SeatNum) {
-		return Lock{}, fmt.Sprintf("座位 %s 已被占用", slot.SeatNum)
+		return Lock{}, fmt.Sprintf("座位 %s 已被占用", slot.SeatNum), false
 	}
-	resp, err := e.pacedWrite(ctx, func() (hdu.ActionResult, error) {
+	resp, err := e.pacedWrite(ctx, time.Time{}, func() (hdu.ActionResult, error) {
 		return client.LockSeat(ctx, seatID, begin, slot.DurationHours)
 	})
 	if err != nil {
-		return Lock{}, fmt.Sprintf("锁座失败: %v", err)
+		if hdu.IsBanned(err) {
+			e.gate.Defer(AccountBan)
+			return Lock{}, fmt.Sprintf("锁座触发限流封禁，已中止后续预锁: %v", err), true
+		}
+		if hdu.IsThrottled(err) {
+			e.gate.Defer(ThrottleCooldown)
+			return Lock{}, fmt.Sprintf("锁座触发限流警告，已中止后续预锁: %v", err), true
+		}
+		return Lock{}, fmt.Sprintf("锁座失败: %v", err), false
 	}
 	if !resp.OK {
-		return Lock{}, "锁座被拒: " + resp.Message
+		libErr := hdu.LibraryError(resp.Message)
+		if hdu.IsBanned(libErr) {
+			e.gate.Defer(AccountBan)
+			return Lock{}, "锁座触发限流封禁，已中止后续预锁: " + resp.Message, true
+		}
+		if hdu.IsThrottled(libErr) {
+			e.gate.Defer(ThrottleCooldown)
+			return Lock{}, "锁座触发限流警告，已中止后续预锁: " + resp.Message, true
+		}
+		return Lock{}, "锁座被拒: " + resp.Message, false
 	}
 	return Lock{
 		SlotID:        slot.ID,
@@ -649,7 +744,7 @@ func (e *Executor) prelockAttempt(ctx context.Context, client Client, slot *core
 		BeginSeconds:  begin.Unix(),
 		DurationHours: slot.DurationHours,
 		Locked:        lockEffective(resp),
-	}, ""
+	}, "", false
 }
 
 func (e *Executor) findLock(slotID string, beginSec int64) *Lock {

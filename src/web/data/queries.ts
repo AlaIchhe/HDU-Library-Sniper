@@ -56,6 +56,7 @@ export function useCheckin() {
 const PERSISTED_CATALOG_QUERY = {
   staleTime: Number.POSITIVE_INFINITY,
   gcTime: Number.POSITIVE_INFINITY,
+  retry: false,
   refetchOnWindowFocus: false,
   refetchOnReconnect: false,
 } as const

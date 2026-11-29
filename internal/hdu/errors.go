@@ -20,6 +20,7 @@ const (
 	KindBanned
 	KindThrottled
 	KindFlowError
+	KindNotOpenYet
 	KindSeatUnavailable
 	KindDuplicate
 	KindAlreadyCheckedIn
@@ -71,6 +72,11 @@ func classifyLibraryMessage(msg string) ErrorKind {
 		return KindThrottled
 	case strings.Contains(msg, "订座流程异常"):
 		return KindFlowError
+	case strings.Contains(msg, "未到预约时间") ||
+		strings.Contains(msg, "超出可预约座位时间范围") ||
+		strings.Contains(msg, "未开放预约") ||
+		strings.Contains(msg, "不在预约时间"):
+		return KindNotOpenYet
 	case strings.Contains(msg, "座位无法预约") ||
 		strings.Contains(msg, "已经被其他人锁定") ||
 		strings.Contains(msg, "座位不可用") ||
@@ -97,6 +103,7 @@ func IsRequestTimeout(err error) bool   { return hasKind(err, KindTimeout) }
 func IsBanned(err error) bool           { return hasKind(err, KindBanned) }
 func IsThrottled(err error) bool        { return hasKind(err, KindThrottled) }
 func IsFlowError(err error) bool        { return hasKind(err, KindFlowError) }
+func IsNotOpenYet(err error) bool       { return hasKind(err, KindNotOpenYet) }
 func IsSeatUnavailable(err error) bool  { return hasKind(err, KindSeatUnavailable) }
 func IsDuplicate(err error) bool        { return hasKind(err, KindDuplicate) }
 func IsAlreadyCheckedIn(err error) bool { return hasKind(err, KindAlreadyCheckedIn) }

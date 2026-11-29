@@ -11,16 +11,19 @@ import (
 	"hdu-library-sniper/internal/booking"
 	"hdu-library-sniper/internal/core"
 	"hdu-library-sniper/internal/events"
+	"hdu-library-sniper/internal/hdu"
 	"hdu-library-sniper/internal/store"
 )
 
 const (
 	ConsentVersion = "2026-08-02.1"
 
+	bookingOpenDelay      = 1 * time.Second
 	checkInOffset         = 60 * time.Second
-	checkInWritePoll      = 10 * time.Second
+	checkInWritePoll      = hdu.DefaultWriteInterval
+	checkInThrottle       = hdu.ThrottleCooldown
 	checkInAuthRetry      = 10 * time.Minute
-	checkInBan            = 10 * time.Minute
+	checkInBan            = hdu.AccountBanCooldown
 	checkInSyncPeakWindow = 60 * time.Second
 )
 
@@ -34,13 +37,14 @@ var syncRetryDelays = []time.Duration{
 
 // Scheduler coordinates 19:59 prelock, 20:00 burst booking, and persistent auto check-in execution.
 type Scheduler struct {
-	store   *store.Store
-	auth    *auth.Service
-	booking *booking.Executor
-	bus     *events.Bus
-	clock   core.Clock
-	sleepFn func(context.Context, time.Duration) bool
-	running atomic.Bool
+	store     *store.Store
+	auth      *auth.Service
+	booking   *booking.Executor
+	bus       *events.Bus
+	clock     core.Clock
+	sleepFn   func(context.Context, time.Duration) bool
+	writeGate *hdu.WriteGate
+	running   atomic.Bool
 
 	wakeCheckIn chan struct{}
 
@@ -61,6 +65,13 @@ func NewWithClock(st *store.Store, authSvc *auth.Service, exec *booking.Executor
 	if clock == nil {
 		clock = core.RealClock{}
 	}
+	var gate *hdu.WriteGate
+	if exec != nil {
+		gate = exec.WriteGate()
+	}
+	if gate == nil {
+		gate = hdu.NewWriteGate(hdu.DefaultWriteInterval, clock, nil)
+	}
 	s := &Scheduler{
 		store:       st,
 		auth:        authSvc,
@@ -68,6 +79,7 @@ func NewWithClock(st *store.Store, authSvc *auth.Service, exec *booking.Executor
 		bus:         bus,
 		clock:       clock,
 		sleepFn:     sleepWithContext,
+		writeGate:   gate,
 		wakeCheckIn: make(chan struct{}, 1),
 		scheduler:   "running",
 		state:       "idle",
@@ -244,7 +256,7 @@ func (s *Scheduler) bookingLoop(ctx context.Context) {
 			s.prelockOnce(ctx)
 		}
 		anchor := core.BookingAnchorDelaySeconds(core.ShanghaiSecondsOfDay(s.clock.Now()))
-		if !s.sleep(ctx, time.Duration(anchor)*time.Second) {
+		if !s.sleep(ctx, time.Duration(anchor)*time.Second+bookingOpenDelay) {
 			return
 		}
 		if !s.hasEnabledPlan() {

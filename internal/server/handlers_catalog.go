@@ -19,9 +19,11 @@ const catalogStaleAfter = 30 * 24 * time.Hour
 
 var errNoFloorsAvailable = errors.New("该房间类型当前没有可预约楼层（可能尚未开放预约，请尝试其他房间类型）")
 
-// catalogFlights coalesces concurrent cold loads and background refreshes per cache key.
+// catalogFlights coalesces concurrent cold loads and background refreshes per cache key,
+// and serializes upstream HDU catalog fetches to avoid triggering server concurrency 404s.
 type catalogFlights struct {
 	mu         sync.Mutex
+	fetchMu    sync.Mutex
 	locks      map[string]*sync.Mutex
 	refreshing map[string]bool
 }
@@ -113,7 +115,15 @@ func loadCatalog[T any](
 		}
 	}
 
-	fresh, err := fetch(reqCtx)
+	var fresh T
+	var err error
+	if s.catalog != nil {
+		s.catalog.fetchMu.Lock()
+		fresh, err = fetch(reqCtx)
+		s.catalog.fetchMu.Unlock()
+	} else {
+		fresh, err = fetch(reqCtx)
+	}
 	if err != nil {
 		return zero, err
 	}
@@ -132,7 +142,9 @@ func scheduleCatalogRefresh[T any](s *Server, key string, fetch func(ctx context
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), core.WriteTimeout)
 		defer cancel()
+		s.catalog.fetchMu.Lock()
 		fresh, err := fetch(ctx)
+		s.catalog.fetchMu.Unlock()
 		if err != nil {
 			return
 		}

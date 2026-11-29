@@ -37,7 +37,11 @@ func (s *Server) handleBookingAction(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "不支持的预约操作")
 		return
 	}
-	if _, err := s.Auth.Client.Action(r.Context(), action, id); err != nil {
+	_, err := s.Auth.Client.Action(r.Context(), action, id)
+	if s.Booking != nil {
+		s.Booking.NoteExternalWrite(err)
+	}
+	if err != nil {
 		writeHDUError(w, err)
 		return
 	}

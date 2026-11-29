@@ -325,7 +325,19 @@ func (s *Scheduler) checkinTick(ctx context.Context) {
 			s.finishMissed(item, "已过签到窗口")
 			continue
 		}
+		if s.writeGate != nil {
+			if rem := s.writeGate.Remaining(); rem > 0 {
+				s.rescheduleWithoutAttempt(item.BookingID, nowMs+rem.Milliseconds())
+				continue
+			}
+			if err := s.writeGate.Wait(ctx); err != nil {
+				return
+			}
+		}
 		_, err := s.auth.Client.Action(ctx, hdu.ActionCheckIn, item.BookingID)
+		if s.writeGate != nil {
+			s.writeGate.NoteError(err)
+		}
 		if err == nil {
 			s.finishCheckInSuccess(item.BookingID, "")
 			continue
@@ -339,6 +351,9 @@ func (s *Scheduler) checkinTick(ctx context.Context) {
 			s.reconcileNonPending(ctx, item.BookingID, msg, nowMs)
 		case hdu.IsBanned(err):
 			s.updateNextAt(item.BookingID, nowMs+checkInBan.Milliseconds())
+			_ = s.store.WriteAudit("checkin_failed", map[string]any{"bookingId": item.BookingID, "error": msg})
+		case hdu.IsThrottled(err):
+			s.updateNextAt(item.BookingID, nowMs+checkInThrottle.Milliseconds())
 			_ = s.store.WriteAudit("checkin_failed", map[string]any{"bookingId": item.BookingID, "error": msg})
 		case hdu.IsAuthExpired(err):
 			nextDelay := checkInAuthRetry
@@ -418,6 +433,24 @@ func (s *Scheduler) reconcileNonPending(ctx context.Context, bookingID, msg stri
 		Title: "自动签到已停止",
 		Body:  msg,
 	}, api.InvalidateBookings, api.InvalidateNextTarget, api.InvalidateCheckIn)
+}
+
+func (s *Scheduler) rescheduleWithoutAttempt(bookingID string, nextAtMs int64) {
+	var updated *core.PendingCheckIn
+	s.mu.Lock()
+	if p, ok := s.pending[bookingID]; ok && nextAtMs > p.NextAtMs {
+		p.NextAtMs = nextAtMs
+		cp := *p
+		updated = &cp
+	}
+	s.mu.Unlock()
+	if updated != nil {
+		if s.store != nil {
+			_ = s.store.UpsertPendingCheckIn(*updated)
+		}
+		s.signalCheckInLoop()
+		s.publishRuntime(api.InvalidateNextTarget)
+	}
 }
 
 func (s *Scheduler) updateNextAt(bookingID string, nextAtMs int64) {
