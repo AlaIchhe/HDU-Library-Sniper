@@ -7,6 +7,7 @@
 - 卸载信息写进 `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\io.github.alaichhe.hdu-library-sniper`
 - 首次启动由 MyGo 写入自启动 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\io.github.alaichhe.hdu-library-sniper`（`--mygo-opened-at-login`）
 - 覆盖安装时用户数据（`%APPDATA%\HDU Library Sniper\data\sniper.db`）保留
+- 运行日志落盘（`%APPDATA%\HDU Library Sniper\logs\app.log`，托盘菜单「打开运行日志」可直接定位）
 - WebView2 窗口渲染（`DesktopAPI.Ready` / `DesktopAPI.Request` 内存 IPC，不监听本地 HTTP 端口）、托盘和单实例锁
 - 开始菜单快捷方式落盘与卸载后清理（文件、注册表、Run 自启动项、快捷方式、进程）
 

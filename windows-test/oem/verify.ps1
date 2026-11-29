@@ -214,6 +214,12 @@ function Invoke-Suite {
     -Pass ("database created at {0}" -f $dbPath) `
     -Fail ("no sqlite database at {0}" -f $dbPath)
 
+  $appLog = Join-Path $dataDir 'logs\app.log'
+  $logReady = Wait-Until { (Test-Path $appLog) -and ((Get-Item $appLog).Length -gt 0) } 30
+  Add-Result -Id 'data.logfile' -Ok $logReady `
+    -Pass ("runtime log written to {0}" -f $appLog) `
+    -Fail ("no runtime log at {0}" -f $appLog)
+
   $run = Get-RunEntry
   $expectedRun = '"{0}" --mygo-opened-at-login' -f $appExe
   Add-Result -Id 'registry.autostart' -Ok ($run -eq $expectedRun) `

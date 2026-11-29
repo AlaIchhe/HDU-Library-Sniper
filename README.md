@@ -71,6 +71,9 @@
 > [!NOTE]
 > 可在系统托盘菜单中开关开机自启（通过 MyGo 系统集成实现）。关闭窗口会隐藏到系统托盘，后台继续运行；从托盘菜单退出才会停止任务。预约和签到时，请保持电脑开机、联网且应用运行。
 
+> [!TIP]
+> 桌面端运行日志写在 `%APPDATA%\HDU Library Sniper\logs\app.log`（macOS 为 `~/Library/Logs/HDU Library Sniper/app.log`），超过 2 MB 自动轮转为 `app.log.1`，托盘菜单「打开运行日志」可直接定位；数据与审计记录在 `%APPDATA%\HDU Library Sniper\data\sniper.db`。
+
 > [!IMPORTANT]
 > 账号凭据（学号密码或微信 openid）使用 AES-256-GCM 加密后保存在本机 SQLite（密钥取自环境变量 `HDU_SNIPER_SECRET_KEY` 或数据目录中自动生成的 `.secret.key`，不降级明文），不上传到第三方服务器；退出登录会清空本地会话与凭据，Cookie 失效时会用已保存的凭据在后台自动重新登录。容器/Web 部署可通过 `HDU_PANEL_PASSWORD` 启用独立的面板访问密码保护。请在可信设备上使用，并遵守学校图书馆服务规则。
 

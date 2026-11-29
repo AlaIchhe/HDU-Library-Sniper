@@ -6,10 +6,12 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -72,12 +74,36 @@ func generateDesktopToken() string {
 	return hex.EncodeToString(b[:])
 }
 
+// setupFileLogging mirrors log output to a file under the app's logs directory.
+// A windowsgui build has no console, so stderr alone loses every startup and
+// runtime message; the desktop app is diagnosed from this file.
+// It returns the file path and a closer for the open handle.
+func setupFileLogging() (string, func()) {
+	dir, err := mygo.App.Path(mygo.PathLogs)
+	if err != nil {
+		return "", func() {}
+	}
+	path := filepath.Join(dir, "app.log")
+	if info, statErr := os.Stat(path); statErr == nil && info.Size() > 2<<20 {
+		_ = os.Rename(path, path+".1")
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return "", func() {}
+	}
+	log.SetOutput(io.MultiWriter(os.Stderr, f))
+	log.SetFlags(log.LstdFlags)
+	return path, func() { _ = f.Close() }
+}
+
 func main() {
 	pg := mygo.App
 	pg.SetName("HDU Library Sniper")
 	if os.Getenv("MYGO_GENERATE") == "" && !pg.RequestSingleInstanceLock() {
 		return
 	}
+	logPath, closeLog := setupFileLogging()
+	defer closeLog()
 
 	mygo.Use(updater.Plugin)
 	mygo.Updater.SetPrereleases(strings.Contains(pg.Version(), "-"))
@@ -181,6 +207,10 @@ func main() {
 		}
 
 		userDir, _ := pg.Path(mygo.PathUserData)
+		if logPath != "" {
+			log.Printf("HDU Library Sniper %s starting; user data %s", pg.Version(), userDir)
+			log.Printf("logging to %s", logPath)
+		}
 		token := generateDesktopToken()
 		opened, err := app.Open(userDir, nil, app.Options{DesktopToken: token})
 		if err != nil {
@@ -264,6 +294,11 @@ func main() {
 					},
 				},
 				{Label: "检查更新…", Click: func(*mygo.MenuItem, *mygo.Window) { updater.CheckForUpdates() }},
+				{Label: "打开运行日志", Click: func(*mygo.MenuItem, *mygo.Window) {
+					if logPath != "" {
+						mygo.Shell.ShowItemInFolder(logPath)
+					}
+				}},
 				mygo.Separator(),
 				{Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) {
 					quitting.Store(true)
