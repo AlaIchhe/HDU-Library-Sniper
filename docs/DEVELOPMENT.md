@@ -6,8 +6,8 @@
 
 推荐环境：
 
-- Go 1.27+（全程 `CGO_ENABLED=0`，无 C 依赖）
-- Bun 1.2+（前端构建与 MyGo CLI）
+- Go 1.27+（全程 `CGO_ENABLED=0`，无 C 依赖；`go.mod` 通过 `tool` 固定 MyGo CLI 版本）
+- Bun 1.2+（前端构建与脚本入口）
 - 容器部署需要 Docker Compose 或 Podman Compose
 
 安装前端依赖并生成 MyGo 绑定：

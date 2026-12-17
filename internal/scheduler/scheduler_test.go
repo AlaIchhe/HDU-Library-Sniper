@@ -307,3 +307,126 @@ func TestSchedulerBusEventsAndClearHelpers(t *testing.T) {
 		t.Fatalf("unexpected change sequence: %+v", got)
 	}
 }
+
+func TestShouldKeepAwakeWindows(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	// Monday 2026-11-30 19:50 Shanghai -> target +2 days = Wednesday (weekday 3).
+	nearBooking := time.Date(2026, 11, 30, 19, 50, 0, 0, core.Shanghai)
+	farBooking := time.Date(2026, 11, 30, 14, 0, 0, 0, core.Shanghai)
+
+	authSvc := auth.NewService(st, nil)
+	bus := events.NewBus()
+	exec := booking.NewExecutor(st, bus)
+	sched := NewWithClock(st, authSvc, exec, bus, fixedClock{now: farBooking})
+
+	if ok, _ := sched.ShouldKeepAwake(); ok {
+		t.Fatal("expected ShouldKeepAwake=false when no plan and no pending check-in")
+	}
+
+	plan := core.BookingPlan{
+		ID:       "p1",
+		Name:     "晚间抢座",
+		Enabled:  true,
+		Weekdays: []int{1, 2, 3, 4, 5, 6, 7},
+		Slots: []core.PlanSlot{{
+			ID:            "s1",
+			RoomType:      "自习室",
+			FloorName:     "3楼",
+			StartHour:     8,
+			DurationHours: 4,
+		}},
+	}
+	if err := st.SavePlan(&plan); err != nil {
+		t.Fatal(err)
+	}
+
+	// 14:00 is far from 20:00 -> no keep-awake needed.
+	if ok, _ := sched.ShouldKeepAwake(); ok {
+		t.Fatal("expected ShouldKeepAwake=false at 14:00")
+	}
+
+	// 19:50 is within 15 minutes of 20:00 -> keep-awake required.
+	sched.clock = fixedClock{now: nearBooking}
+	if ok, reason := sched.ShouldKeepAwake(); !ok || reason == "" {
+		t.Fatalf("expected ShouldKeepAwake=true at 19:50, got ok=%v reason=%q", ok, reason)
+	}
+
+	// Far from booking, but pending check-in within 10 minutes -> keep-awake required.
+	sched.clock = fixedClock{now: farBooking}
+	sched.SetAutoCheckIn(true, true)
+	sched.ObserveBookingsAt([]hdu.RawBooking{{
+		ID:            "ck1",
+		Time:          hdu.FlexInt64(farBooking.Add(5 * time.Minute).Unix()),
+		LimitSignBack: 900,
+		Status:        "0",
+	}}, farBooking)
+	if ok, reason := sched.ShouldKeepAwake(); !ok || reason == "" {
+		t.Fatalf("expected ShouldKeepAwake=true for imminent check-in, got ok=%v reason=%q", ok, reason)
+	}
+
+	// Active running state always requests keep-awake.
+	sched.ClearPending()
+	sched.setState("running")
+	if ok, reason := sched.ShouldKeepAwake(); !ok || reason == "" {
+		t.Fatalf("expected ShouldKeepAwake=true while running, got ok=%v reason=%q", ok, reason)
+	}
+}
+
+func TestWakeUpSignalsBookingSleepAndDebounces(t *testing.T) {
+	st, err := store.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	authSvc := auth.NewService(st, nil)
+	bus := events.NewBus()
+	exec := booking.NewExecutor(st, bus)
+	clk := fixedClock{now: time.Date(2026, 11, 30, 12, 0, 0, 0, core.Shanghai)}
+	sched := NewWithClock(st, authSvc, exec, bus, clk)
+	sched.sleepFn = nil
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sched.mu.Lock()
+	sched.baseCtx = ctx
+	sched.mu.Unlock()
+
+	done := make(chan bool, 1)
+	go func() {
+		_, woken := sched.sleepBooking(ctx, 10*time.Second)
+		done <- woken
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	sched.WakeUp("system_resume")
+	sched.WakeUp("network_online") // debounced within 30s
+
+	select {
+	case woken := <-done:
+		if !woken {
+			t.Fatal("expected sleepBooking to return woken=true on WakeUp")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("sleepBooking did not wake promptly")
+	}
+
+	logs, err := st.ListAudit(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wakeCount := 0
+	for _, entry := range logs {
+		if entry.Event == "system_wake" {
+			wakeCount++
+		}
+	}
+	if wakeCount != 1 {
+		t.Fatalf("expected 1 debounced system_wake audit entry, got %d", wakeCount)
+	}
+}

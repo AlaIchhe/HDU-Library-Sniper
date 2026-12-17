@@ -28,10 +28,11 @@ function StartupGate({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let cancelled = false
+    const controller = new AbortController()
     void (async () => {
       try {
         if (isMyGo()) {
-          const cfg = await DesktopAPI.config()
+          const cfg = await DesktopAPI.config.with({ signal: controller.signal })()
           if (cancelled) return
           setDesktopTransport(cfg.baseUrl, cfg.token)
         } else {
@@ -50,6 +51,7 @@ function StartupGate({ children }: { children: ReactNode }) {
     })()
     return () => {
       cancelled = true
+      controller.abort()
     }
   }, [])
 

@@ -26,8 +26,7 @@ export interface PlanFormValues {
 type FieldError = { type: string; message: string }
 type FieldErrors<T extends object> = Partial<Record<keyof T, FieldError>>
 type ResolverResult<T extends object> =
-  | { values: T; errors: FieldErrors<T> }
-  | { values: Record<string, never>; errors: FieldErrors<T> }
+  { values: T; errors: FieldErrors<T> } | { values: Record<string, never>; errors: FieldErrors<T> }
 
 type Resolver<T extends object> = (
   values: T,

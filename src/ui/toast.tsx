@@ -165,12 +165,7 @@ function Toasts({
 export const toastManager: ReturnType<typeof Toast.createToastManager> = Toast.createToastManager();
 
 type ToastPosition =
-  | "top-left"
-  | "top-center"
-  | "top-right"
-  | "bottom-left"
-  | "bottom-center"
-  | "bottom-right";
+  "top-left" | "top-center" | "top-right" | "bottom-left" | "bottom-center" | "bottom-right";
 
 interface ToastProviderProps extends Toast.Provider.Props {
   position?: ToastPosition;

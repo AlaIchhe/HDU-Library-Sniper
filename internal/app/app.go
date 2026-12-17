@@ -22,6 +22,7 @@ import (
 type Options struct {
 	DesktopToken  string
 	PanelPassword string
+	SecretKeyring auth.Keyring
 }
 
 // Runtime bundles the shared backend services used by both cmd/server and the MyGo desktop app.
@@ -63,7 +64,7 @@ func Open(homeDir string, frontend fs.FS, opts ...Options) (*Runtime, error) {
 	if err != nil {
 		return nil, err
 	}
-	secrets, err := auth.OpenSecretStore(dataDir)
+	secrets, err := auth.OpenSecretStoreWithKeyring(dataDir, cfg.SecretKeyring)
 	if err != nil {
 		_ = st.Close()
 		return nil, err

@@ -24,6 +24,7 @@ import (
 
 	"hdu-library-sniper/internal/api"
 	"hdu-library-sniper/internal/app"
+	"hdu-library-sniper/internal/core"
 	"hdu-library-sniper/internal/events"
 )
 
@@ -105,7 +106,7 @@ func main() {
 	logPath, closeLog := setupFileLogging()
 	defer closeLog()
 
-	mygo.Use(updater.Plugin)
+	mygo.Use(newDesktopUpdaterPlugin())
 	mygo.Updater.SetPrereleases(strings.Contains(pg.Version(), "-"))
 	desktop := newDesktopAPI()
 	mygo.Bind(desktop)
@@ -113,16 +114,28 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	keepAwake := newPowerGuard(func(reason string) func() {
+		return mygo.Power.KeepAwake(reason, false)
+	})
+	badge := newBadgeTracker(func(text string) {
+		pg.Dock.SetBadge(text)
+	})
+
 	var (
 		mu          sync.Mutex
 		rt          *app.Runtime
 		httpSrv     *http.Server
 		unsubEvents func()
+		offResume   func()
+		offNet      func()
 		mainWin     *mygo.Window
+		tray        *mygo.Tray
+		lastTrayKey string
 		quitting    atomic.Bool
 	)
 
 	showWindow := func() {
+		badge.ClearUnread()
 		mu.Lock()
 		win := mainWin
 		if win != nil && !win.IsDestroyed() {
@@ -147,6 +160,9 @@ func main() {
 			StateKey:        "main",
 			BackgroundColor: "light-dark(#f8fafc, #09090b)",
 		})
+		win.OnFocus(func() {
+			badge.ClearUnread()
+		})
 		win.OnClose(func(e *mygo.CloseEvent) {
 			if !quitting.Load() {
 				e.PreventDefault()
@@ -158,7 +174,91 @@ func main() {
 		mu.Unlock()
 	}
 
-	pg.OnSecondInstance(func(_ []string, _ string) { showWindow() })
+	var refreshDesktopState func()
+
+	buildTrayMenu := func(statusLabel string, openAtLogin bool) *mygo.Menu {
+		return mygo.NewMenu([]*mygo.MenuItem{
+			{Label: statusLabel, Disabled: true},
+			mygo.Separator(),
+			{Label: "显示窗口", Click: func(*mygo.MenuItem, *mygo.Window) { showWindow() }},
+			{Label: "立即同步预约与签到", Click: func(*mygo.MenuItem, *mygo.Window) {
+				mu.Lock()
+				cur := rt
+				mu.Unlock()
+				if cur != nil {
+					cur.Scheduler.SyncAsync()
+				}
+			}},
+			{
+				Label:   "开机自启动",
+				Type:    mygo.MenuItemCheckbox,
+				Checked: openAtLogin,
+				Click: func(item *mygo.MenuItem, _ *mygo.Window) {
+					_ = pg.SetOpenAtLogin(item.Checked)
+					if refreshDesktopState != nil {
+						go refreshDesktopState()
+					}
+				},
+			},
+			{Label: "检查更新…", Click: func(*mygo.MenuItem, *mygo.Window) { updater.CheckForUpdates() }},
+			{Label: "打开运行日志", Click: func(*mygo.MenuItem, *mygo.Window) {
+				if logPath != "" {
+					mygo.Shell.ShowItemInFolder(logPath)
+				}
+			}},
+			mygo.Separator(),
+			{Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) {
+				quitting.Store(true)
+				pg.Quit()
+			}},
+		})
+	}
+
+	refreshDesktopState = func() {
+		mu.Lock()
+		cur := rt
+		tr := tray
+		mu.Unlock()
+		if cur == nil {
+			return
+		}
+		needAwake, reason := cur.Scheduler.ShouldKeepAwake()
+		keepAwake.Reconcile(needAwake, reason)
+
+		status := cur.Scheduler.Status()
+		authed := cur.Auth.Authenticated()
+		badge.SetAuthRequired(status.State == "auth_required")
+
+		if tr == nil {
+			return
+		}
+		menuStatus, tooltip := buildTraySummary(authed, status.State, cur.Scheduler.NextExecutionTarget())
+		openAtLogin := pg.OpenAtLogin()
+		key := menuStatus + "|" + tooltip
+		if openAtLogin {
+			key += "|1"
+		} else {
+			key += "|0"
+		}
+		mu.Lock()
+		if key == lastTrayKey {
+			mu.Unlock()
+			return
+		}
+		lastTrayKey = key
+		mu.Unlock()
+		tr.SetToolTip(tooltip)
+		tr.SetMenu(buildTrayMenu(menuStatus, openAtLogin))
+	}
+
+	pg.OnSecondInstance(func(args []string, _ string) {
+		if slices.Contains(args, "--open-log") && logPath != "" {
+			mygo.Shell.ShowItemInFolder(logPath)
+			return
+		}
+		showWindow()
+	})
+	pg.OnNotificationClick(func(_ string) { showWindow() })
 	pg.OnActivate(func(hasVisible bool) {
 		if !hasVisible {
 			showWindow()
@@ -168,13 +268,24 @@ func main() {
 	pg.OnBeforeQuit(func(*mygo.QuitEvent) { quitting.Store(true) })
 	pg.OnQuit(func() {
 		cancel()
+		keepAwake.Release()
 		mu.Lock()
 		unsub := unsubEvents
 		unsubEvents = nil
+		stopResume := offResume
+		offResume = nil
+		stopNet := offNet
+		offNet = nil
 		srv := httpSrv
 		httpSrv = nil
 		cur := rt
 		mu.Unlock()
+		if stopResume != nil {
+			stopResume()
+		}
+		if stopNet != nil {
+			stopNet()
+		}
 		if unsub != nil {
 			unsub()
 		}
@@ -205,6 +316,8 @@ func main() {
 				{Role: mygo.RoleWindowMenu},
 			}))
 		}
+		setupJumpList(pg)
+		notifyRolledBackUpdate(pg, showWindow)
 
 		userDir, _ := pg.Path(mygo.PathUserData)
 		if logPath != "" {
@@ -212,7 +325,10 @@ func main() {
 			log.Printf("logging to %s", logPath)
 		}
 		token := generateDesktopToken()
-		opened, err := app.Open(userDir, nil, app.Options{DesktopToken: token})
+		opened, err := app.Open(userDir, nil, app.Options{
+			DesktopToken:  token,
+			SecretKeyring: mygoKeyring{},
+		})
 		if err != nil {
 			desktop.setReady(DesktopConfig{}, err)
 			log.Printf("backend startup error: %v", err)
@@ -232,19 +348,29 @@ func main() {
 					return
 				}
 				ev, ok := msg.Payload.(api.AppEvent)
-				if !ok || ev.Kind != api.AppEventNotification || ev.Notification == nil {
+				if !ok {
 					return
 				}
-				if windowInFront() {
-					return
+				switch ev.Kind {
+				case api.AppEventSession, api.AppEventRuntime:
+					go refreshDesktopState()
+				case api.AppEventNotification:
+					if ev.Notification == nil || windowInFront() {
+						return
+					}
+					notif := *ev.Notification
+					if notif.Level == core.NotifyError || notif.Level == core.NotifyWarning {
+						badge.NoteAlert()
+					}
+					go func() {
+						n := mygo.NewNotification(mygo.NotificationOptions{
+							Title: notif.Title,
+							Body:  notif.Body,
+						})
+						n.OnClick(func() { showWindow() })
+						_ = n.Show()
+					}()
 				}
-				notif := *ev.Notification
-				go func() {
-					_ = mygo.NewNotification(mygo.NotificationOptions{
-						Title: notif.Title,
-						Body:  notif.Body,
-					}).Show()
-				}()
 			})
 
 			srv := &http.Server{
@@ -257,10 +383,25 @@ func main() {
 				}
 			}()
 
+			resumeOff := mygo.Power.OnResume(func() {
+				log.Printf("system resumed from sleep; waking scheduler")
+				opened.Scheduler.WakeUp("system_resume")
+				go refreshDesktopState()
+			})
+			netOff := mygo.Network.OnChanged(func(st mygo.NetworkStatus) {
+				if st.Online {
+					log.Printf("network became online; waking scheduler")
+					opened.Scheduler.WakeUp("network_online")
+					go refreshDesktopState()
+				}
+			})
+
 			mu.Lock()
 			rt = opened
 			httpSrv = srv
 			unsubEvents = unsub
+			offResume = resumeOff
+			offNet = netOff
 			mu.Unlock()
 
 			if pg.IsPackaged() {
@@ -275,41 +416,42 @@ func main() {
 				BaseURL: "http://" + ln.Addr().String(),
 				Token:   token,
 			}, nil)
+			mygo.Updater.ConfirmStart()
+
+			go func() {
+				ticker := time.NewTicker(30 * time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+						refreshDesktopState()
+					}
+				}
+			}()
 		}
 
+		if slices.Contains(os.Args[1:], "--open-log") && logPath != "" {
+			mygo.Shell.ShowItemInFolder(logPath)
+		}
 		showWindow()
 
-		tray, trayErr := mygo.NewTray(mygo.TrayOptions{
+		initialMenu := buildTrayMenu("状态：正在初始化…", pg.OpenAtLogin())
+		createdTray, trayErr := mygo.NewTray(mygo.TrayOptions{
 			ID:      "main",
 			Icon:    appIconPNG,
 			ToolTip: "HDU Library Sniper",
-			Menu: mygo.NewMenu([]*mygo.MenuItem{
-				{Label: "显示窗口", Click: func(*mygo.MenuItem, *mygo.Window) { showWindow() }},
-				{
-					Label:   "开机自启动",
-					Type:    mygo.MenuItemCheckbox,
-					Checked: pg.OpenAtLogin(),
-					Click: func(item *mygo.MenuItem, _ *mygo.Window) {
-						_ = pg.SetOpenAtLogin(item.Checked)
-					},
-				},
-				{Label: "检查更新…", Click: func(*mygo.MenuItem, *mygo.Window) { updater.CheckForUpdates() }},
-				{Label: "打开运行日志", Click: func(*mygo.MenuItem, *mygo.Window) {
-					if logPath != "" {
-						mygo.Shell.ShowItemInFolder(logPath)
-					}
-				}},
-				mygo.Separator(),
-				{Label: "退出", Click: func(*mygo.MenuItem, *mygo.Window) {
-					quitting.Store(true)
-					pg.Quit()
-				}},
-			}),
+			Menu:    initialMenu,
 		})
 		if trayErr != nil {
 			log.Printf("tray setup warning: %v", trayErr)
 		} else {
-			tray.OnClick(func() { showWindow() })
+			createdTray.OnClick(func() { showWindow() })
+			mu.Lock()
+			tray = createdTray
+			mu.Unlock()
+			go refreshDesktopState()
 		}
 	})
 

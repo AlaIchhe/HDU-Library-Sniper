@@ -25,6 +25,9 @@ const (
 	checkInAuthRetry      = 10 * time.Minute
 	checkInBan            = hdu.AccountBanCooldown
 	checkInSyncPeakWindow = 60 * time.Second
+	keepAwakeBookingLead  = 15 * time.Minute
+	keepAwakeCheckInLead  = 10 * time.Minute
+	wakeSyncCooldown      = 30 * time.Second
 )
 
 var syncRetryDelays = []time.Duration{
@@ -37,15 +40,17 @@ var syncRetryDelays = []time.Duration{
 
 // Scheduler coordinates 19:59 prelock, 20:00 burst booking, and persistent auto check-in execution.
 type Scheduler struct {
-	store     *store.Store
-	auth      *auth.Service
-	booking   *booking.Executor
-	bus       *events.Bus
-	clock     core.Clock
-	sleepFn   func(context.Context, time.Duration) bool
-	writeGate *hdu.WriteGate
-	running   atomic.Bool
+	store          *store.Store
+	auth           *auth.Service
+	booking        *booking.Executor
+	bus            *events.Bus
+	clock          core.Clock
+	sleepFn        func(context.Context, time.Duration) bool
+	writeGate      *hdu.WriteGate
+	running        atomic.Bool
+	lastWakeSyncMs atomic.Int64
 
+	wakeBooking chan struct{}
 	wakeCheckIn chan struct{}
 
 	mu          sync.Mutex
@@ -80,6 +85,7 @@ func NewWithClock(st *store.Store, authSvc *auth.Service, exec *booking.Executor
 		clock:       clock,
 		sleepFn:     sleepWithContext,
 		writeGate:   gate,
+		wakeBooking: make(chan struct{}, 1),
 		wakeCheckIn: make(chan struct{}, 1),
 		scheduler:   "running",
 		state:       "idle",
@@ -129,11 +135,82 @@ func (s *Scheduler) publishNotification(notif core.Notification, invalidate ...a
 	})
 }
 
+func (s *Scheduler) signalBookingLoop() {
+	select {
+	case s.wakeBooking <- struct{}{}:
+	default:
+	}
+}
+
 func (s *Scheduler) signalCheckInLoop() {
 	select {
 	case s.wakeCheckIn <- struct{}{}:
 	default:
 	}
+}
+
+// WakeUp recalculates booking/check-in timers after an OS resume or network reconnect
+// and triggers a debounced background session/check-in refresh.
+func (s *Scheduler) WakeUp(reason string) {
+	s.signalBookingLoop()
+	s.signalCheckInLoop()
+
+	nowMs := s.clock.Now().UnixMilli()
+	prev := s.lastWakeSyncMs.Load()
+	if prev > 0 && nowMs-prev < wakeSyncCooldown.Milliseconds() {
+		return
+	}
+	if !s.lastWakeSyncMs.CompareAndSwap(prev, nowMs) {
+		return
+	}
+	if s.store != nil {
+		_ = s.store.WriteAudit("system_wake", map[string]any{"reason": reason})
+	}
+	go func() {
+		ctx := s.lifecycleCtx()
+		if ctx.Err() != nil {
+			return
+		}
+		if s.auth != nil && !s.auth.Authenticated() {
+			s.auth.Restore(ctx)
+		}
+		if s.AutoCheckInEnabled() {
+			s.SyncCheckIns(ctx)
+		}
+	}()
+}
+
+// ShouldKeepAwake reports whether the desktop host should stay awake to avoid
+// missing an imminent 20:00 booking window, active booking run, or auto check-in.
+func (s *Scheduler) ShouldKeepAwake() (bool, string) {
+	s.mu.Lock()
+	running := s.state == "running"
+	s.mu.Unlock()
+	if running {
+		return true, "正在执行图书馆抢座"
+	}
+
+	now := s.clock.Now()
+	if s.store != nil {
+		if plan, err := s.store.EnabledPlan(); err == nil && plan != nil {
+			if anchor, ok := core.NextPlanAnchor(now, plan); ok {
+				if delta := anchor.Sub(now); delta <= keepAwakeBookingLead {
+					return true, "即将进入 20:00 自动抢座窗口"
+				}
+			}
+		}
+	}
+
+	if s.AutoCheckInEnabled() {
+		if _, nextMs, ok := s.NextCheckIn(); ok {
+			delta := time.Duration(nextMs-now.UnixMilli()) * time.Millisecond
+			if delta <= keepAwakeCheckInLead {
+				return true, "即将执行图书馆自动签到"
+			}
+		}
+	}
+
+	return false, ""
 }
 
 func (s *Scheduler) Status() core.RuntimeStatus {
@@ -243,20 +320,29 @@ func (s *Scheduler) RunNow(ctx context.Context) (bool, string) {
 func (s *Scheduler) bookingLoop(ctx context.Context) {
 	for {
 		if !s.hasEnabledPlan() {
-			if !s.sleep(ctx, 60*time.Second) {
+			ok, woken := s.sleepBooking(ctx, 60*time.Second)
+			if !ok && !woken {
 				return
 			}
 			continue
 		}
 		prelock := core.BookingPrelockDelaySeconds(core.ShanghaiSecondsOfDay(s.clock.Now()), core.BookingPrelockLeadSeconds)
 		if prelock > 0 {
-			if !s.sleep(ctx, time.Duration(prelock)*time.Second) {
+			ok, woken := s.sleepBooking(ctx, time.Duration(prelock)*time.Second)
+			if !ok {
+				if woken {
+					continue
+				}
 				return
 			}
 			s.prelockOnce(ctx)
 		}
 		anchor := core.BookingAnchorDelaySeconds(core.ShanghaiSecondsOfDay(s.clock.Now()))
-		if !s.sleep(ctx, time.Duration(anchor)*time.Second+bookingOpenDelay) {
+		ok, woken := s.sleepBooking(ctx, time.Duration(anchor)*time.Second+bookingOpenDelay)
+		if !ok {
+			if woken {
+				continue
+			}
 			return
 		}
 		if !s.hasEnabledPlan() {
@@ -333,6 +419,25 @@ func (s *Scheduler) sleep(ctx context.Context, d time.Duration) bool {
 		return s.sleepFn(ctx, d)
 	}
 	return sleepWithContext(ctx, d)
+}
+
+func (s *Scheduler) sleepBooking(ctx context.Context, d time.Duration) (completed, woken bool) {
+	if s.sleepFn != nil {
+		return s.sleepFn(ctx, d), false
+	}
+	if d <= 0 {
+		return ctx.Err() == nil, false
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false, false
+	case <-s.wakeBooking:
+		return false, true
+	case <-t.C:
+		return true, false
+	}
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) bool {

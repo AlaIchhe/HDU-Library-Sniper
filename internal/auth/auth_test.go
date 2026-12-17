@@ -3,10 +3,13 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -564,4 +567,85 @@ func TestQrExpiredSessionsReleaseSlots(t *testing.T) {
 	}
 	// 收尾时取消第三张码，避免后台循环把测试拖满整个 TTL。
 	svc.CancelQrLogin(third.UUID)
+}
+
+type memKeyring struct {
+	data map[string][]byte
+	err  error
+}
+
+func (m *memKeyring) Get(key string) ([]byte, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	v, ok := m.data[key]
+	if !ok {
+		return nil, ErrKeyNotFound
+	}
+	return append([]byte(nil), v...), nil
+}
+
+func (m *memKeyring) Set(key string, value []byte) error {
+	if m.err != nil {
+		return m.err
+	}
+	if m.data == nil {
+		m.data = make(map[string][]byte)
+	}
+	m.data[key] = append([]byte(nil), value...)
+	return nil
+}
+
+func TestOpenSecretStoreWithKeyringMigrationAndFallback(t *testing.T) {
+	t.Setenv("HDU_SNIPER_SECRET_KEY", "")
+
+	// 1. Create legacy file-based store and seal a secret.
+	dir := t.TempDir()
+	legacy, err := OpenSecretStore(dir)
+	if err != nil {
+		t.Fatalf("open legacy store: %v", err)
+	}
+	if legacy.Scheme() != SchemeFile {
+		t.Fatalf("legacy scheme = %q, want %q", legacy.Scheme(), SchemeFile)
+	}
+	ct, scheme, err := legacy.Seal("super-secret-password")
+	if err != nil {
+		t.Fatalf("legacy seal: %v", err)
+	}
+
+	// 2. Open with a keyring: must migrate the exact key, decrypt old ciphertext, and remove .secret.key.
+	kr := &memKeyring{}
+	migrated, err := OpenSecretStoreWithKeyring(dir, kr)
+	if err != nil {
+		t.Fatalf("open migrated store: %v", err)
+	}
+	if migrated.Scheme() != SchemeKeyring {
+		t.Fatalf("migrated scheme = %q, want %q", migrated.Scheme(), SchemeKeyring)
+	}
+	plain, err := migrated.Open(ct, scheme)
+	if err != nil || plain != "super-secret-password" {
+		t.Fatalf("migrated decrypt = (%q, %v), want super-secret-password", plain, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, ".secret.key")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected legacy .secret.key to be removed after migration, statErr=%v", statErr)
+	}
+
+	// 3. Reopening with the same keyring reloads the key without recreating .secret.key.
+	reopened, err := OpenSecretStoreWithKeyring(dir, kr)
+	if err != nil {
+		t.Fatalf("reopen keyring store: %v", err)
+	}
+	if plain2, openErr := reopened.Open(ct, scheme); openErr != nil || plain2 != "super-secret-password" {
+		t.Fatalf("reopened decrypt = (%q, %v)", plain2, openErr)
+	}
+
+	// 4. Unsupported keyring gracefully falls back to file-backed key.
+	fallbackDir := t.TempDir()
+	fallback, err := OpenSecretStoreWithKeyring(fallbackDir, &memKeyring{err: errors.ErrUnsupported})
+	if err != nil {
+		t.Fatalf("fallback open: %v", err)
+	}
+	if fallback.Scheme() != SchemeFile {
+		t.Fatalf("fallback scheme = %q, want %q", fallback.Scheme(), SchemeFile)
+	}
 }
