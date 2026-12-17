@@ -2,6 +2,30 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.1.0] - 2026-12-17
+
+### Added
+- **防休眠与休眠唤醒 / 断网自愈**：
+  - 临近 20:00 抢座窗口（提前 15 分钟）、正在执行抢座、或临近自动签到（提前 10 分钟）时，自动通过 `mygo.Power.KeepAwake` 阻止系统挂起（不影响熄屏），窗口结束后自动释放。
+  - 监听系统休眠唤醒（`mygo.Power.OnResume`）与网络恢复在线（`mygo.Network.OnChanged`），立即重算抢座与签到定时器以消除休眠时钟漂移，并做 30 秒防抖的后台会话恢复与状态同步。
+- **系统原生钥匙串托管凭据密钥**：
+  - 桌面端通过 `mygo.Secrets`（macOS Keychain / Windows Credential Manager / Linux Secret Service）托管 AES-256-GCM 主密钥，升级后自动迁移已有 `.secret.key` 并清理旧明文密钥文件；无钥匙串环境自动回退到本地密钥文件，服务端/容器部署行为保持不变。
+- **托盘、通知、角标与任务栏体验升级**：
+  - 托盘悬停提示与右键菜单实时展示登录态与下一次预约/签到时间，并新增「立即同步预约与签到」快捷项。
+  - 点击系统桌面通知（抢座结果、签到提醒、更新回滚提示等）可直接拉起并聚焦主窗口。
+  - 登录失效或后台出现错误/告警通知时在 Dock/任务栏图标上显示角标，聚焦窗口或恢复登录后自动清除。
+  - Windows 任务栏右键菜单（JumpList）新增「打开主窗口」与「打开运行日志」快捷任务。
+- **自动更新稳健性与中文提示增强**：
+  - 启用后台更新完成后主动提醒重启（`OfferRelaunch`），并将网络/超时/DNS/证书等更新错误转换为清晰的中文提示。
+  - 接入新版 MyGo 启动健康确认（`ConfirmStart`）与异常更新自动回滚检测（`RolledBack`），发生回滚时写入 `app.log` 并弹通知提醒。
+
+### Changed
+- **适配 MyGo 框架最新版（`v1.0.0-beta.13`）**：
+  - 通过 `go.mod` `tool` 指令锁定 `github.com/egoist/mygo/cmd/mygo` CLI，确保构建与更新清单签名（`signature2`）和运行时版本完全一致。
+  - 重新生成 `src/web/mygo.ts`，并在前端 `StartupGate` 中接入可取消的 IPC 调用（`DesktopAPI.config.with({ signal })`）。
+- **全面升级所有 Go 与前端依赖至最新版本**：
+  - 升级 Vite 8、Vitest 5、`@vitejs/plugin-react` 6（配合 `@rolldown/plugin-babel` 启用 React Compiler）、`vite-plugin-pwa` 2、Motion 15、React 19.3、Base UI 1.9、TanStack Query/Router、Biome 2.6.11、TypeScript 7.1.1-rc 以及 `modernc.org/sqlite` 1.64 等全部依赖。
+
 ## [4.0.3] - 2026-11-29
 
 ### Fixed
