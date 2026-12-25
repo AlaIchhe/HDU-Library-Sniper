@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [4.1.1] - 2026-12-25
+
+### Changed
+- **升级 TypeScript 至正式版 `7.1.2`**（替换 `7.1.1-rc`）并更新 `bun.lock`。
+
+### Docs
+- **全面修正文档与实现漂移**：
+  - 统一 `docs/DEPLOYMENT.md`、`README.md` 与实际逻辑中的退出登录说明（退出登录会清空本地会话与已保存凭据）。
+  - 同步 `README.md`、`docs/MACOS.md` 与 `docs/DEPLOYMENT.md` 的凭据密钥托管说明（桌面端默认使用系统原生钥匙串并自动迁移清理旧 `.secret.key`，容器/服务端与无钥匙串环境回退环境变量或 `.secret.key`）。
+  - 修正 `docs/DEPLOYMENT.md` 中容器镜像工作流触发条件与 tag 说明（推送 `v*` 标签或手动触发构建 `linux/amd64` 镜像）。
+  - 修正 `README.md` 与 `docs/MACOS.md` 中的 macOS 分架构产物说明（`arm64` / `amd64`）与全平台桌面能力表述。
+- **优化 README 首页结构**：补充浅/深色静态界面截图、Mermaid 工作原理简图（突出 `docs/HUITU-LIMITS.md` 防风控设计）、一行 Docker 启动命令与常见问题 FAQ。
+
 ## [4.1.0] - 2026-12-17
 
 ### Added
