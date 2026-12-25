@@ -4,7 +4,7 @@
 
 ## 配置环境变量
 
-学号/密码或微信 openid、会话 Cookie 由登录页保存在本地 SQLite 数据库中，首次使用时在登录页登录即可；Cookie 失效时会使用已保存的凭据（密码或 openid）自动重新登录。退出登录只清除会话，不会清除已保存凭据。
+学号/密码或微信 openid、会话 Cookie 由登录页保存在本地 SQLite 数据库中，首次使用时在登录页登录即可；Cookie 失效时会使用已保存的凭据（密码或 openid）自动重新登录。退出登录会清空本地会话与已保存凭据。
 
 如需自定义部署参数，复制 `.env.example` 为本地未跟踪的 `.env.local`，按需填写：
 
@@ -13,7 +13,7 @@ HDU_SNIPER_HOME=/path/to/hdu-library-sniper
 HDU_WEB_PORT=8000
 ```
 
-保存的凭据（密码 / openid）使用 AES-256-GCM 加密；可通过 `HDU_SNIPER_SECRET_KEY` 指定密钥，未配置时会在数据目录（`HDU_SNIPER_HOME`）下自动生成并持久化 `0600` 权限的 `.secret.key`。请确保设备与数据卷权限仅限当前用户，不要提交 `.env.local`、密码、Cookie 或 SQLite 数据库。
+保存的凭据（密码 / openid）使用 AES-256-GCM 加密；容器/服务端部署可通过 `HDU_SNIPER_SECRET_KEY` 指定密钥，未配置时会在数据目录（`HDU_SNIPER_HOME`）下自动生成并持久化 `0600` 权限的 `.secret.key`（桌面端则优先托管到系统原生钥匙串）。请确保设备与数据卷权限仅限当前用户，不要提交 `.env.local`、密码、Cookie 或 SQLite 数据库。
 
 ## 容器部署
 
@@ -68,7 +68,7 @@ bun run podman:down
 
 #### 预构建镜像
 
-`.github/workflows/image.yml` 会在推送到 `main` 时构建容器镜像并推送到 GitHub Container Registry，部署机可以直接使用镜像，不必 clone 仓库或在本地安装 Bun/Node 工具链：
+`.github/workflows/image.yml` 会在推送 `v*` 版本标签（或手动触发工作流）时构建 `linux/amd64` 容器镜像并推送到 GitHub Container Registry，部署机可以直接使用镜像，不必 clone 仓库或在本地安装 Bun/Node 工具链：
 
 ```bash
 podman pull ghcr.io/alaichhe/hdu-library-sniper:latest
@@ -87,7 +87,7 @@ podman run -d --name hdu-library-sniper \
 
 镜像 tag：
 
-- `latest`：`main` 分支最新一次构建；
+- `latest`：最新正式 `v*` 发布版本（非预发布版本）或手动触发构建；
 - `sha-<short>`：按提交固定的版本，便于回滚；
 - `v*`：仓库打 tag 时发布的版本。
 
